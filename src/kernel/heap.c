@@ -1,5 +1,6 @@
 #include <kernel/heap.h>
 #include <kernel/spinlock.h>
+#include <kernel/string.h>
 
 /*
  * First-fit freelist + wilderness (bump) heap.
@@ -460,6 +461,69 @@ void kfree(void *ptr)
     flags = spin_lock_irqsave(&g_heap_lock);
     free_raw_locked(ptr);
     spin_unlock_irqrestore(&g_heap_lock, flags);
+}
+
+void *kzalloc(size_t size)
+{
+    void *p = kmalloc(size);
+    if (p)
+        memset(p, 0, size);
+    return p;
+}
+
+void *kcalloc(size_t count, size_t size)
+{
+    size_t total;
+
+    if (!count || !size)
+        return NULL;
+    if (count > (size_t)-1 / size)
+        return NULL;
+    total = count * size;
+    return kzalloc(total);
+}
+
+void *krealloc(void *ptr, size_t size)
+{
+    heap_block_t *b;
+    size_t old_payload;
+    void *fresh;
+
+    if (!ptr)
+        return kmalloc(size);
+    if (size == 0) {
+        kfree(ptr);
+        return NULL;
+    }
+
+    b = (heap_block_t *)((uint8_t *)ptr - HEAP_HDR_SIZE);
+    if (b->magic != HEAP_MAGIC_USED || !block_span_ok(b))
+        return NULL; /* not ours */
+    old_payload = b->size > HEAP_HDR_SIZE ? b->size - HEAP_HDR_SIZE : 0;
+    if (old_payload >= size)
+        return ptr; /* shrink in place */
+
+    fresh = kmalloc(size);
+    if (!fresh)
+        return NULL;
+    memcpy(fresh, ptr, old_payload);
+    kfree(ptr);
+    return fresh;
+}
+
+char *kstrdup(const char *s)
+{
+    size_t n;
+    char *out;
+
+    if (!s)
+        return NULL;
+    n = strlen(s) + 1u;
+    out = (char *)kmalloc(n);
+    if (!out)
+        return NULL;
+    memcpy(out, s, n);
+    return out;
 }
 
 size_t heap_used(void)

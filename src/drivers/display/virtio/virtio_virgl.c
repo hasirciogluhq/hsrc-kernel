@@ -1,5 +1,5 @@
 #include "virtio_virgl.h"
-#include <drivers/console/vga.h>
+#include <drivers/console/serial.h>
 #include <kernel/heap.h>
 #include <kernel/string.h>
 
@@ -1205,7 +1205,7 @@ int virtio_virgl_init(virtio_ring_t *ring, virtio_scanout_t *so)
     if (!ring || !so)
         return -1;
     if (!virtio_ring_has_virgl()) {
-        vga_print("virgl: skip (feature not negotiated)\n");
+        klog("virgl: skip (feature not negotiated)\n");
         return -1;
     }
 
@@ -1217,16 +1217,16 @@ int virtio_virgl_init(virtio_ring_t *ring, virtio_scanout_t *so)
     g_vg.next_sview = OBJ_SVIEW_BASE;
 
     if (ctx_create() < 0) {
-        vga_print("virgl: CTX_CREATE failed\n");
+        klog("virgl: CTX_CREATE failed\n");
         return -1;
     }
     if (pipeline_create() < 0) {
-        vga_print("virgl: pipeline create failed\n");
+        klog("virgl: pipeline create failed\n");
         return -1;
     }
 
     g_vg.ready = 1;
-    vga_print("virgl: ring SUBMIT_3D ready\n");
+    klog("virgl: ring SUBMIT_3D ready\n");
     return 0;
 }
 

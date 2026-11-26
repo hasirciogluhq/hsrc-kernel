@@ -8,11 +8,11 @@ alwaysApply: true
 ## Kernel is standalone
 
 - The kernel must boot and remain usable **without** a GUI stack.
-- Do **not** halt if `display_active()` or `disp_api` is missing.
-- **GUI mode**: display provider + `display.kmod` (`disp_api`) → splash → hand off to `/init`.
+- Do **not** halt if `display_active()` or DisplayController is missing.
+- **GUI mode**: GPU driver + `DisplayController` (DisplayController) → splash → hand off to `/init`.
 - **Console mode**: no GUI stack (or no `/init`) → boot continues; idle only (no kernel shell).
 - Kernel never spawns session apps (WM, shell, terminal). Only `/init`.
-- `gui_stack_ready()` = `display_active() && disp_api_get()` (no DX/mkdx).
+- `gui_stack_ready()` = `display_active() && display_controller_api_get()` (no DX/mkdx).
 
 ## Packages (think separate products)
 
@@ -27,7 +27,7 @@ alwaysApply: true
 - PATH default: `/system/bin:/applications`.
 - Executables use `.exec`; bare names resolve via PATH.
 
-## Display providers (QEMU)
+## GPU drivers (QEMU)
 
 - **One** primary display only:
   - BGA: `-vga std` → `display_bga`
@@ -39,7 +39,7 @@ alwaysApply: true
 ```text
 src/drivers/
   core/ bus/pci/ console/ input/
-  display/{display.c,gpu.c,display_mod.c,providers/{bga,virtio_gpu}}
+  display/{display.c,gpu.c,display_mod.c,GPU drivers/{bga,virtio_gpu}}
   block/ fs/ vfs/ part/ net/
 include/drivers/{driver.h,bus/,console/,input/,display/,vfs/}
 ```
@@ -71,4 +71,4 @@ include/drivers/{driver.h,bus/,console/,input/,display/,vfs/}
 
 ## Locking note
 
-- `klock_disp` serializes `disp_api` + `drivers_poll` (asm spinlock). Not a graphics “DX” lock.
+- `klock_disp` serializes DisplayController + `drivers_poll` (asm spinlock). Not a graphics “DX” lock.

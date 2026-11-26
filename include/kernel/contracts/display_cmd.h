@@ -1,13 +1,13 @@
-#ifndef DRIVERS_GPU_CMD_H
-#define DRIVERS_GPU_CMD_H
+#ifndef KERNEL_CONTRACTS_DISPLAY_CMD_H
+#define KERNEL_CONTRACTS_DISPLAY_CMD_H
 
 #include <kernel/types.h>
 
 /*
- * Display-driver command IR (between display.kmod and GpuProvider).
+ * Display-driver command IR (DisplayController → GPU kernel driver).
  *
- * Reed records DISP_CMD_* (handles).
- * display.kmod resolves handles → gpu_cmd_* (ready buffers / views).
+ * The client records DISP_CMD_* (handles).
+ * DisplayController resolves handles → gpu_cmd_* (ready buffers / views).
  * Virtio converts gpu_cmd_* → virtio-gpu ring packets, processes, returns status.
  *
  * No CPU raster here — packets carry ready resource views only.
@@ -34,7 +34,7 @@ typedef struct gpu_cmd_hdr {
     uint16_t size; /* total packet bytes incl. hdr; 4-aligned */
 } gpu_cmd_hdr_t;
 
-/* Resolved guest view — display.kmod fills; provider never looks up handles. */
+/* Resolved guest view — the controller fills it; drivers never look up handles. */
 typedef struct gpu_buf_view {
     void    *data;
     uint32_t size;
@@ -151,4 +151,4 @@ typedef struct gpu_cmd_present {
     uint32_t x, y, w, h; /* 0,0,0,0 = full */
 } gpu_cmd_present_t;
 
-#endif
+#endif /* KERNEL_CONTRACTS_DISPLAY_CMD_H */

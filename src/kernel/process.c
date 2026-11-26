@@ -12,7 +12,7 @@
 #include <kernel/epoll.h>
 #include <kernel/syscall.h>
 #include <kernel/vfs.h>
-#include <kernel/disp_api.h>
+#include <kernel/contracts/display.h>
 #include <kernel/smp.h>
 #include <kernel/klock.h>
 #include <drivers/console/serial.h>
@@ -128,17 +128,28 @@ static int process_ensure_ustack(process_t *p, uint32_t want)
     return 0;
 }
 
+/*
+ * Map the top window of the stack reserve. The rest faults in through
+ * mm_fault(): a deep call stack grows on its own instead of dying with
+ * "killing user process" as it did before the page-fault path existed.
+ */
 static int process_map_ustack(process_t *p)
 {
     uint32_t va;
+    uint32_t eager;
     size_t npages;
 
     if (!p || !p->as || !p->ustack_base || p->ustack_size == 0)
         return -1;
-    npages = p->ustack_size / PAGE_SIZE;
-    va = USER_STACK_TOP - p->ustack_size;
-    if (vmm_map_pages(p->as, va, (uint32_t)(uintptr_t)p->ustack_base, npages,
-                      VMM_WRITE | VMM_USER) < 0)
+    eager = p->ustack_size < MM_STACK_EAGER_BYTES ? p->ustack_size
+                                                  : MM_STACK_EAGER_BYTES;
+    npages = eager / PAGE_SIZE;
+    if (npages == 0)
+        npages = 1;
+    va = USER_STACK_TOP - (uint32_t)npages * PAGE_SIZE;
+    if (vmm_map_pages(p->as, va, (uint32_t)(uintptr_t)p->ustack_base +
+                                      (p->ustack_size - (uint32_t)npages * PAGE_SIZE),
+                      npages, VMM_WRITE | VMM_USER) < 0)
         return -1;
     p->ustack_top = USER_STACK_TOP;
     return 0;
@@ -362,7 +373,7 @@ static void process_free_console(pid_t pid)
 
 static void process_free_windows(pid_t pid)
 {
-    const disp_api_t *disp = disp_api_get();
+    const display_controller_api_t *disp = display_controller_api_get();
     if (disp && disp->cleanup_pid)
         disp->cleanup_pid((uint32_t)pid);
 }
@@ -554,6 +565,7 @@ static process_t *alloc_process(const char *name, int need_ustack, uint32_t usta
         p->cpu = -1;
         p->home_cpu = -1;
         p->cpu_affinity = -1;
+        p->priority = PROC_PRIO_DEF;
         p->kill_pending = 0;
         p->group = NULL;
         p->thread_arg = NULL;
@@ -930,12 +942,13 @@ pid_t process_create_user_stack(const char *name, void (*entry)(void),
     }
     /*
      * Hard-pin user/GUI to BSP. Smoke-tested: affinity=-1 → intermittent
-     * #UD (vector 6) in window-manager during present/input. disp_api uses
+     * #UD (vector 6) in window-manager during present/input. DisplayController uses
      * klock_disp, but provider/virtio paths are not fully SMP-safe yet.
      * Revisit when display is proven multi-CPU. Soft home stays BSP.
      */
     p->home_cpu = 0;
     p->cpu_affinity = 0;
+    p->priority = PROC_PRIO_DEF;
     setup_kstack(p, user_trampoline, entry);
     return p->pid;
 }
@@ -963,6 +976,32 @@ pid_t process_gettid(void)
  * Clamped to [1, PROC_THREADS_HARD_MAX]; scheduler runs up to cpu_count()
  * threads truly in parallel.
  */
+int process_clamp_priority(int prio)
+{
+    if (prio < PROC_PRIO_MIN)
+        return PROC_PRIO_MIN;
+    if (prio > PROC_PRIO_MAX)
+        return PROC_PRIO_MAX;
+    return prio;
+}
+
+int process_set_priority(pid_t tid, int prio)
+{
+    process_t *p = tid ? process_by_tid(tid) : process_current();
+
+    if (!p)
+        return -1;
+    p->priority = process_clamp_priority(prio);
+    return p->priority;
+}
+
+int process_get_priority(pid_t tid)
+{
+    process_t *p = tid ? process_by_tid(tid) : process_current();
+
+    return p ? p->priority : -1;
+}
+
 int process_threads_max(void)
 {
     int n = smp_cpu_count();

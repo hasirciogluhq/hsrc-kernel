@@ -3,7 +3,7 @@
 #include <kernel/env.h>
 #include <kernel/argv.h>
 #include <kernel/exec.h>
-#include <kernel/disp_api.h>
+#include <kernel/contracts/display.h>
 #include <kernel/service.h>
 #include <kernel/scheduler.h>
 #include <kernel/sync.h>
@@ -343,10 +343,9 @@ static long do_open(long path, long flags)
         return -1;
     }
     if (resolve_path(p, upath, kpath, sizeof(kpath)) < 0) {
-        fs_log_ret("open", -1);
+            fs_log_ret("open", -1);
         return -1;
     }
-
     vfd = vfs_open(kpath, (int)flags);
     if (vfd < 0) {
         fs_log_ret("open", vfd);
@@ -1000,6 +999,17 @@ static size_t disp_arg_size(uint32_t op)
     case DISP_OP_IMPORT:          return sizeof(disp_import);
     case DISP_OP_STATS:           return sizeof(disp_stats);
     case DISP_OP_SUBMIT:          return sizeof(disp_submit);
+    case DISP_OP_CONNECTOR:       return sizeof(disp_connector_query);
+    case DISP_OP_MODES:           return sizeof(disp_mode_query);
+    case DISP_OP_COMMIT:          return sizeof(disp_commit);
+    case DISP_OP_FB_OPEN:         return sizeof(disp_fb_open);
+    case DISP_OP_PUBLISH:         return sizeof(disp_publish);
+    case DISP_OP_LOOKUP:          return sizeof(disp_lookup);
+    case DISP_OP_CONTEXT:         return sizeof(disp_context);
+    case DISP_OP_QUEUE:           return sizeof(disp_queue_submit);
+    case DISP_OP_BUNDLE:          return sizeof(disp_bundle_submit);
+    case DISP_OP_BUNDLE_BIND:     return sizeof(disp_bundle_bind);
+    case DISP_OP_RT_INFO:         return sizeof(disp_rt_info);
     default:                      return 0;
     }
 }
@@ -1017,6 +1027,15 @@ static int disp_arg_writes_back(uint32_t op)
     case DISP_OP_EXPORT:
     case DISP_OP_IMPORT:
     case DISP_OP_STATS:
+    case DISP_OP_CONNECTOR:
+    case DISP_OP_MODES:
+    case DISP_OP_COMMIT:
+    case DISP_OP_FB_OPEN:
+    case DISP_OP_PUBLISH:
+    case DISP_OP_LOOKUP:
+    case DISP_OP_CONTEXT:
+    case DISP_OP_BUNDLE_BIND:
+    case DISP_OP_RT_INFO:
         return 1;
     default:
         return 0;
@@ -1025,7 +1044,7 @@ static int disp_arg_writes_back(uint32_t op)
 
 static long do_disp_call(long op, long argp)
 {
-    const disp_api_t *api = disp_api_get();
+    const display_controller_api_t *api = display_controller_api_get();
     process_t *p = process_leader(process_current());
     uint8_t karg[128];
     size_t sz;
@@ -1036,7 +1055,7 @@ static long do_disp_call(long op, long argp)
 
     if (!api || !api->call || !p)
         return -1;
-    if (op <= 0 || (uint32_t)op > 21)
+    if (op <= 0 || (uint32_t)op > 32)
         return -1;
     sz = disp_arg_size((uint32_t)op);
     if (sz == 0 || sz > sizeof(karg))
@@ -1075,6 +1094,36 @@ static long do_disp_call(long op, long argp)
             return -1;
         }
         u->data = payload;
+    } else if ((uint32_t)op == DISP_OP_BUNDLE) {
+        disp_bundle_submit *u = (disp_bundle_submit *)karg;
+        user_payload = u->bundle;
+        payload_len = u->size;
+        if (!user_payload || payload_len == 0 ||
+            payload_len > DISP_MAX_SUBMIT_BYTES)
+            return -1;
+        payload = kmalloc(payload_len);
+        if (!payload)
+            return -1;
+        if (copy_from_user(payload, user_payload, payload_len) < 0) {
+            kfree(payload);
+            return -1;
+        }
+        u->bundle = payload;
+    } else if ((uint32_t)op == DISP_OP_QUEUE) {
+        disp_queue_submit *u = (disp_queue_submit *)karg;
+        user_payload = u->cmds;
+        payload_len = u->size;
+        if (!user_payload || payload_len == 0 ||
+            payload_len > DISP_MAX_SUBMIT_BYTES)
+            return -1;
+        payload = kmalloc(payload_len);
+        if (!payload)
+            return -1;
+        if (copy_from_user(payload, user_payload, payload_len) < 0) {
+            kfree(payload);
+            return -1;
+        }
+        u->cmds = payload;
     } else if ((uint32_t)op == DISP_OP_SUBMIT) {
         disp_submit *u = (disp_submit *)karg;
         user_payload = u->cmds;
@@ -1773,6 +1822,8 @@ long syscall_dispatch(long n, long a1, long a2, long a3, long a4, long a5)
     case SYS_THREAD_DETACH: return do_thread_detach(a1);
     case SYS_YIELD:  return do_yield(a1);
     case SYS_SLEEP:  return do_sleep(a1);
+    case SYS_THREAD_SETPRIO: return process_set_priority((pid_t)a1, (int)a2);
+    case SYS_THREAD_GETPRIO: return process_get_priority((pid_t)a1);
     case SYS_SCHED_GET: return do_sched_get(a1);
     case SYS_SCHED_SET: return do_sched_set(a1, a2);
     case SYS_FORK:   return -1;

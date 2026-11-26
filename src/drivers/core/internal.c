@@ -4,6 +4,7 @@
 #include <drivers/input/keyboard.h>
 #include <drivers/input/mouse.h>
 #include <drivers/console/console.h>
+#include <kernel/contracts/display.h>
 #include <kernel/string.h>
 
 /* ---- VGA (early, already running before framework) ---- */
@@ -62,6 +63,13 @@ static int console_drv_init(driver_t *drv, void *ctx)
     return 0;
 }
 
+static int display_controller_drv_init(driver_t *drv, void *ctx)
+{
+    (void)drv;
+    (void)ctx;
+    return display_controller_init();
+}
+
 static void fill_name(driver_t *d, const char *name, const char *ver)
 {
     memset(d, 0, sizeof(*d));
@@ -112,5 +120,18 @@ void drivers_register_internal(void)
     d.flags = DRIVER_FLAG_AUTO;
     d.priority = 40;
     d.init = mouse_drv_init;
+    driver_register(&d);
+
+    /*
+     * DisplayController (nickname REED) — builtin, not a .kmod any more.
+     * Publishes the SYS_DISP_CALL resource API. GPU drivers (display_bga /
+     * display_virtio) register later from initrd and are resolved per call.
+     */
+    fill_name(&d, DISPLAY_CONTROLLER_NAME, DISPLAY_CONTROLLER_VERSION);
+    d.kind = DRIVER_KIND_INTERNAL;
+    d.class = DRIVER_CLASS_GPU;
+    d.flags = DRIVER_FLAG_AUTO;
+    d.priority = 45;
+    d.init = display_controller_drv_init;
     driver_register(&d);
 }

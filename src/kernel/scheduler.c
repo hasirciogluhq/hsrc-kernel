@@ -188,8 +188,17 @@ static int app_packed_on_cpu(process_t *p, int cpu)
  */
 static int pick_score(process_t *p, int cpu)
 {
-    int score = 0;
+    int prio = p->priority;
+    int score;
     int home;
+
+    /* Priority is the dominant term: a thread at PROC_PRIO_MAX outranks the
+     * best possible locality score of one at the default. */
+    if (prio < PROC_PRIO_MIN)
+        prio = PROC_PRIO_MIN;
+    if (prio > PROC_PRIO_MAX)
+        prio = PROC_PRIO_MAX;
+    score = (prio - PROC_PRIO_DEF) * 400;
 
     if (p->cpu == cpu)
         score += 100;

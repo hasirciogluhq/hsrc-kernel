@@ -74,11 +74,11 @@ Stuff that actually exists in the tree - no LinkedIn buzzwords:
                            │ .kmod / initrd
 ┌──────────────────────────▼──────────────────────────────┐
 │  drivers                                                │
-│  display.kmod · GpuProvider · virtio · block/fs · input  │
+│  DisplayController · GPU drivers · virtio · block/fs · input  │
 └─────────────────────────────────────────────────────────┘
 ```
 
-Graphics rule of thumb: **kernel owns scanout & present; apps own pixels.** `display.kmod` + GpuProvider (BGA / virtio); Reed/Kilim paint in usermode; WM composites. No "draw a button in ring 0".
+Graphics rule of thumb: **kernel owns scanout & present; apps own pixels.** DisplayController + GPU drivers (BGA / virtio); Reed/Kilim paint in usermode; WM composites. No "draw a button in ring 0".
 
 ---
 
@@ -91,7 +91,7 @@ Why not. Dear ImGui runs as a normal usermode `.hxe` app - custom `imgui_impl_ug
 **Display backend - SW *or* GPU scanout. Apps don't pick.** PCI decides. `display_active()` / presence wins:
 
 - **Software** - BGA / LFB. CPU compose + present. Classic. Reliable. Pixels the hard way.
-- **GPU** - VirtIO-GPU on PCI probe. 2D scanout via `display_ops`, auto-selected by priority. Not a 3D ImGui shader backend - scanout flex only. Today.
+- **GPU** - VirtIO-GPU on PCI probe. 2D scanout via the GPU driver contract, auto-selected by priority. Not a 3D ImGui shader backend - scanout flex only. Today.
 
 Compositor and apps stay on ugx either way. Backend swaps underfoot. Same paint path upstairs.
 

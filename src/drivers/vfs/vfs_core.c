@@ -4,6 +4,7 @@
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/string.h>
+#include <drivers/console/serial.h>
 #include <kernel/module.h>
 #include <kernel/process.h>
 #include <kernel/scheduler.h>

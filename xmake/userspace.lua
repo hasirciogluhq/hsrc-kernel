@@ -41,7 +41,8 @@ target("dynlib-libfs")
 target("userspace")
     set_kind("phony")
     set_default(true)
-    add_deps("sdk-core", "sdk-reed", "sdk-kilim", "sdk-wm", "dynlib-libfs",
+    add_deps("sdk-core", "sdk-sw", "sdk-reed", "sdk-kilim", "sdk-wm", "dynlib-libfs",
         "app-init", "app-window-manager", "app-os-shell",
         "app-os-settings", "app-terminal", "app-files", "app-activity-monitor",
-        "app-minesweeper", "app-imgui-demo")
+        "app-minesweeper", "app-imgui-demo", "app-rasterizer",
+        "app-bundle-demo")

@@ -1,6 +1,6 @@
 ---
 description: Draw, damage, present, and buffer pipeline engineering rules
-globs: src/drivers/display/**,userspace/sdk/**,userspace/window-manager/**,include/user/sdk/**,include/user/disp.h,include/drivers/display/**
+globs: src/drivers/display/**,src/subsystems/graphics/**,userspace/sdk/**,userspace/window-manager/**,include/user/sdk/**,include/user/disp.h,include/kernel/contracts/**,include/kernel/types/display.h
 alwaysApply: false
 ---
 
@@ -10,7 +10,7 @@ Draw komut üretimi userspace'te; çizim gerçek GPU'da. Frame başına tek pres
 
 ## DO (pozitif)
 
-- Reed cmdbuf → `DISP_OP_SUBMIT` → GpuProvider `gpu_submit` GPU tarafında yürür.
+- Reed cmdbuf → `DISP_OP_SUBMIT` → GPU driver `submit` GPU tarafında yürür.
 - Frame başına tek present; damage rect'leri union edilerek verilir.
 - Buffer'lar page-aligned allocate edilir; export/import ile paylaşılır.
 - Wallpaper/static katman cache'lenir; her frame decode yok.
@@ -18,7 +18,7 @@ Draw komut üretimi userspace'te; çizim gerçek GPU'da. Frame başına tek pres
 ## DON'T (negatif)
 
 - CPU blit / CPU fill / CPU blend / soft raster YASAK.
-- Front buffer'a doğrudan yazmak YASAK (provider present hariç).
+- Front buffer'a doğrudan yazmak YASAK (GPU driver flip hariç).
 - Present hot path'inde format/pitch dönüşümü, readback veya alloc YASAK.
 - Full-screen clear + redraw'ı varsayılan yol yapmak YASAK.
 
@@ -26,8 +26,8 @@ Draw komut üretimi userspace'te; çizim gerçek GPU'da. Frame başına tek pres
 
 - **P01** DO: Draw komutları Reed cmdbuf'a kaydedilir ve `DISP_OP_SUBMIT` ile GPU'ya gider. DON'T: Userspace veya kernel'de CPU execute. Why: Userspace komut üretir; B23.
 - **P02** DO: Frame başına en fazla bir present hedeflenir (`Kilim::end_frame` / WM compose). DON'T: Aynı frame içinde çoklu present. Why: Display bandwidth sınırı.
-- **P03** DO: Present provider'ın atomik yolu ile yapılır. DON'T: Front buffer'a doğrudan yazmak. Why: Tear-free garanti.
-- **P04** DO: Present GpuProvider `present` / `present_rect(s)` üzerinden gerçekleşir. DON'T: Alternatif scanout kestirmeleri. Why: Tek scanout yolu.
+- **P03** DO: Present GPU driver'ın atomik yolu ile yapılır. DON'T: Front buffer'a doğrudan yazmak. Why: Tear-free garanti.
+- **P04** DO: Present GPU driver `present` / `present_rect(s)` üzerinden gerçekleşir. DON'T: Alternatif scanout kestirmeleri. Why: Tek scanout yolu.
 - **P05** DO: Yalnızca damage'lı region çizilir/compose edilir. DON'T: Damage dışı region'ı yeniden çizmek. Why: Minimum redraw.
 - **P06** DO: Damage yoksa idle kalınır; present yok. DON'T: Idle'da full-screen clear+redraw. Why: Cache ve bandwidth israfı.
 - **P07** DO: Damage rect'leri birleştirilerek iletilir (`present_rects` / WM damage union). DON'T: Her küçük rect'i ayrı göndermek. Why: Aşırı fragmentasyon pahalıdır.

@@ -1,4 +1,5 @@
 #include <user/sdk/reed.hpp>
+#include <user/sdk/sw/exec.hpp>
 #include <user/sdk/syscall.hpp>
 #include <kernel/syscall.h>
 #include <kernel/string.h>
@@ -6,7 +7,7 @@
 
 /*
  * Reed — OpenGL-style userspace client.
- * Records DISP_CMD_* into a command buffer; submit → display.kmod → gpu_cmd_*
+ * Records DISP_CMD_* into a command buffer; submit → DisplayController (REED) → gpu_cmd_*
  * → GpuProvider (virtio ring). NEVER writes pixels.
  */
 
@@ -203,6 +204,273 @@ int Device::import_handle(uint32_t token, uint32_t *handle_out)
     if (handle_out)
         *handle_out = a.handle;
     return 0;
+}
+
+int Device::query_connector(uint32_t index, ConnectorInfo *out)
+{
+    disp_connector_query q;
+
+    if (!out)
+        return -1;
+    memset(&q, 0, sizeof(q));
+    q.index = index;
+    if (call(DISP_OP_CONNECTOR, &q) < 0)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    out->connector_id = q.out.connector_id;
+    out->connected = q.out.connected;
+    out->type = q.out.type;
+    out->mode_count = q.out.mode_count;
+    out->crtc_id = q.out.crtc_id;
+    out->fb_id = q.out.fb_id;
+    out->mm_width = q.out.mm_width;
+    out->mm_height = q.out.mm_height;
+    memcpy(out->name, q.out.name, sizeof(out->name));
+    return q.out.connector_id ? 0 : -1;
+}
+
+int Device::connector_count()
+{
+    ConnectorInfo info;
+    int n = 0;
+
+    while (n < 32 && query_connector((uint32_t)n, &info) == 0)
+        n++;
+    return n;
+}
+
+int Device::query_mode(uint32_t connector_id, uint32_t index, ModeInfo *out)
+{
+    disp_mode_query q;
+
+    if (!out)
+        return -1;
+    memset(&q, 0, sizeof(q));
+    q.connector_id = connector_id;
+    q.index = index;
+    if (call(DISP_OP_MODES, &q) < 0)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    out->width = q.out.width;
+    out->height = q.out.height;
+    out->refresh_mhz = q.out.refresh_mhz;
+    out->flags = q.out.flags;
+    return q.out.width ? 0 : -1;
+}
+
+int Device::commit(uint32_t connector_id, uint32_t fb_handle,
+                   uint32_t mode_index, uint32_t flags, CommitResult *out)
+{
+    disp_commit c;
+
+    memset(&c, 0, sizeof(c));
+    c.connector_id = connector_id;
+    c.fb_id = fb_handle;
+    c.mode_index = mode_index;
+    c.flags = flags;
+    if (call(DISP_OP_COMMIT, &c) < 0) {
+        if (out) {
+            out->status = c.status;
+            out->fence_id = 0;
+        }
+        return -1;
+    }
+    if (out) {
+        out->status = c.status;
+        out->fence_id = c.fence_id;
+    }
+    return c.status == DISP_COMMIT_OK ? 0 : -1;
+}
+
+Device::Context Device::create_context(uint32_t engine, uint32_t priority)
+{
+    disp_context c;
+    Context out;
+
+    memset(&c, 0, sizeof(c));
+    c.op = DISP_CONTEXT_CREATE;
+    c.engine = engine;
+    c.priority = priority;
+    if (call(DISP_OP_CONTEXT, &c) < 0)
+        return out;
+    out.id = c.id;
+    return out;
+}
+
+void Device::destroy_context(Context &ctx)
+{
+    disp_context c;
+
+    if (!ctx.id)
+        return;
+    memset(&c, 0, sizeof(c));
+    c.op = DISP_CONTEXT_DESTROY;
+    c.id = ctx.id;
+    (void)call(DISP_OP_CONTEXT, &c);
+    ctx.id = 0;
+}
+
+int Device::submit_queue(const QueueSubmit &s)
+{
+    disp_queue_submit q;
+
+    if (!s.ctx || !s.cmds || !s.size)
+        return -1;
+    memset(&q, 0, sizeof(q));
+    q.ctx_id = s.ctx;
+    q.cmds = s.cmds;
+    q.size = s.size;
+    q.wait_fence = s.wait_fence;
+    q.signal_fence = s.signal_fence;
+    return (int)call(DISP_OP_QUEUE, &q);
+}
+
+int Device::build_bundle(void *dst, uint32_t cap, const BundleResource *res,
+                         uint32_t res_count, const void *cmds,
+                         uint32_t cmd_len)
+{
+    disp_bundle_header *hdr;
+    disp_bundle_res *table;
+    uint32_t need;
+
+    if (!dst || !cmds || !cmd_len || res_count > DISP_MAX_BUNDLE_SLOTS)
+        return -1;
+    need = (uint32_t)sizeof(disp_bundle_header) +
+           res_count * (uint32_t)sizeof(disp_bundle_res) + cmd_len;
+    if (need > cap)
+        return -1;
+
+    hdr = (disp_bundle_header *)dst;
+    hdr->magic = DISP_BUNDLE_MAGIC;
+    hdr->version = DISP_BUNDLE_VERSION;
+    hdr->generation = 1;
+    hdr->res_count = res_count;
+    hdr->cmd_len = cmd_len;
+
+    table = (disp_bundle_res *)((uint8_t *)dst + sizeof(*hdr));
+    for (uint32_t i = 0; i < res_count; i++) {
+        table[i].slot = res[i].slot;
+        table[i].kind = res[i].kind;
+        table[i].token = res[i].token;
+    }
+    memcpy((uint8_t *)dst + sizeof(*hdr) +
+               res_count * (uint32_t)sizeof(disp_bundle_res),
+           cmds, cmd_len);
+    return (int)need;
+}
+
+int Device::submit_bundle(const void *bundle, uint32_t size, uint32_t ctx_id,
+                          uint32_t wait_fence, uint32_t signal_fence)
+{
+    disp_bundle_submit q;
+
+    if (!bundle || !size)
+        return -1;
+    memset(&q, 0, sizeof(q));
+    q.bundle = bundle;
+    q.size = size;
+    q.ctx_id = ctx_id;
+    q.wait_fence = wait_fence;
+    q.signal_fence = signal_fence;
+    return (int)call(DISP_OP_BUNDLE, &q);
+}
+
+int Device::bind_bundle_resource(uint32_t token, uint32_t *handle)
+{
+    disp_bundle_bind b;
+
+    if (!token || !handle)
+        return -1;
+    memset(&b, 0, sizeof(b));
+    b.token = token;
+    if (call(DISP_OP_BUNDLE_BIND, &b) < 0 || !b.handle)
+        return -1;
+    *handle = b.handle;
+    return 0;
+}
+
+Buffer Device::adopt_buffer(uint32_t handle, BufferKind kind)
+{
+    Buffer b;
+    disp_buffer_map a;
+
+    if (!handle)
+        return b;
+    memset(&a, 0, sizeof(a));
+    a.handle = handle;
+    if (Device::call(DISP_OP_BUFFER_MAP, &a) < 0)
+        return b;
+    b.handle_ = handle;
+    b.kind_ = kind;
+    b.size_ = a.size;
+    b.mapped_ = a.ptr;
+    return b;
+}
+
+RenderTarget Device::adopt_render_target(uint32_t handle)
+{
+    RenderTarget rt;
+    disp_rt_info info;
+
+    if (!handle)
+        return rt;
+    memset(&info, 0, sizeof(info));
+    info.handle = handle;
+    if (Device::call(DISP_OP_RT_INFO, &info) < 0 || !info.color_tex)
+        return rt;
+    rt.handle_ = handle;
+    rt.color_ = adopt_texture(info.color_tex);
+    if (info.depth_tex)
+        rt.depth_ = adopt_texture(info.depth_tex);
+    if (!rt.color_.valid()) {
+        rt.handle_ = 0;
+        return rt;
+    }
+    return rt;
+}
+
+int Device::publish(const char *name, uint32_t handle, uint32_t *token)
+{
+    disp_publish p;
+
+    if (!name || !handle)
+        return -1;
+    memset(&p, 0, sizeof(p));
+    p.handle = handle;
+    strncpy(p.name, name, sizeof(p.name) - 1);
+    if (call(DISP_OP_PUBLISH, &p) < 0)
+        return -1;
+    if (token)
+        *token = p.token;
+    return 0;
+}
+
+int Device::lookup(const char *name, uint32_t *token)
+{
+    disp_lookup l;
+
+    if (!name || !token)
+        return -1;
+    memset(&l, 0, sizeof(l));
+    strncpy(l.name, name, sizeof(l.name) - 1);
+    if (call(DISP_OP_LOOKUP, &l) < 0)
+        return -1;
+    *token = l.token;
+    return l.token ? 0 : -1;
+}
+
+Texture2D Device::open_framebuffer(uint32_t fb_id)
+{
+    disp_fb_open a;
+    Texture2D t;
+
+    if (!fb_id)
+        return t;
+    memset(&a, 0, sizeof(a));
+    a.fb_id = fb_id;
+    if (call(DISP_OP_FB_OPEN, &a) < 0 || !a.handle)
+        return t;
+    return adopt_texture(a.handle);
 }
 
 Texture2D Device::adopt_texture(uint32_t handle)
@@ -406,6 +674,7 @@ void CommandList::begin()
     recording_ = true;
     ended_ = false;
     draw_calls_ = 0;
+    target_handle_ = 0;
     cmd_len_ = 0;
 }
 
@@ -499,6 +768,7 @@ void CommandList::bind_render_target(RenderTarget &rt)
     c.hdr.op = DISP_CMD_BIND_RT;
     c.hdr.size = (uint16_t)sizeof(c);
     c.handle = rt.handle();
+    target_handle_ = rt.handle();
     (void)emit(&c, sizeof(c));
 }
 
@@ -614,9 +884,91 @@ void CommandList::blit(const Texture2D &src, RenderTarget &dst, int32_t dst_x, i
     (void)emit(&c, sizeof(c));
 }
 
+/*
+ * CPU fallback resources: a submit the driver rejects (2D scanout-only GPU, no
+ * 2D/3D engine) is executed here instead, on the same command stream. That is
+ * what keeps the compositor alive on hardware with no drawing engine — the
+ * pixels are made in userspace, never in the kernel.
+ */
+namespace {
+
+struct CpuCtx {
+    reed::Device      *dev;
+    reed::Texture2D    tex[8];
+    reed::RenderTarget rt[4];
+    reed::Buffer       buf[4];
+    uint32_t           ntex, nrt, nbuf;
+    sw::Rasterizer     rast;
+};
+
+int cpu_resolve(void *cookie, uint32_t handle, uint32_t kind, sw::ResView *out)
+{
+    CpuCtx *c = (CpuCtx *)cookie;
+
+    memset(out, 0, sizeof(*out));
+    if (!c || !c->dev || !handle)
+        return -1;
+
+    if (kind == sw::kResBuffer) {
+        reed::Buffer b = c->dev->adopt_buffer(handle);
+        void *px;
+        if (!b.valid() || c->nbuf >= 4)
+            return -1;
+        px = b.map();
+        if (!px)
+            return -1;
+        c->buf[c->nbuf++] = b;
+        out->data = px;
+        out->bytes = b.size();
+        out->ok = 1;
+        return 0;
+    }
+
+    if (kind == sw::kResRt) {
+        reed::RenderTarget rt;
+        void *px;
+        if (c->nrt >= 4)
+            return -1;
+        rt = c->dev->adopt_render_target(handle);
+        if (!rt.valid())
+            return -1;
+        px = rt.color().map();
+        if (!px)
+            return -1;
+        c->rt[c->nrt++] = rt;
+        out->view.px = (uint32_t *)px;
+        out->view.width = (int)rt.color().width();
+        out->view.height = (int)rt.color().height();
+        out->view.stride_px = (int)(rt.color().stride() / 4u);
+        out->ok = 1;
+        return 0;
+    }
+
+    {
+        reed::Texture2D t = c->dev->adopt_texture(handle);
+        void *px;
+        if (!t.valid() || c->ntex >= 8)
+            return -1;
+        px = t.map();
+        if (!px || !t.width() || !t.height())
+            return -1;
+        c->tex[c->ntex++] = t;
+        out->view.px = (uint32_t *)px;
+        out->view.width = (int)t.width();
+        out->view.height = (int)t.height();
+        out->view.stride_px = (int)(t.stride() / 4u);
+        out->ok = 1;
+        return 0;
+    }
+}
+
+} /* namespace */
+
 int CommandList::submit(Fence *fence)
 {
     disp_submit a;
+    int rc;
+
     recording_ = false;
     ended_ = true;
     if (cmd_len_ == 0) {
@@ -628,7 +980,46 @@ int CommandList::submit(Fence *fence)
     a.cmds = cmd_;
     a.size = cmd_len_;
     a.fence = fence ? fence->handle() : 0;
-    return (int)Device::call(DISP_OP_SUBMIT, &a);
+    rc = (int)Device::call(DISP_OP_SUBMIT, &a);
+    if (rc >= 0)
+        return rc;
+
+    /* Driver refused the stream: run it here, into the bound target's pixels. */
+    if (dev_ && target_handle_) {
+        static CpuCtx ctx;
+        sw::ExecStats st;
+        reed::RenderTarget rt = dev_->adopt_render_target(target_handle_);
+        void *px;
+        sw::Surface s;
+
+        if (!rt.valid())
+            return rc;
+        px = rt.color().map();
+        if (!px)
+            return rc;
+        s.px = (uint32_t *)px;
+        s.width = (int)rt.color().width();
+        s.height = (int)rt.color().height();
+        s.stride_px = (int)(rt.color().stride() / 4u);
+
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.dev = dev_;
+        st = sw::exec((const uint8_t *)cmd_, cmd_len_, s, cpu_resolve, &ctx,
+                      ctx.rast);
+        for (uint32_t i = 0; i < ctx.nrt; i++)
+            ctx.rt[i].destroy();
+        for (uint32_t i = 0; i < ctx.ntex; i++)
+            ctx.tex[i].destroy();
+        for (uint32_t i = 0; i < ctx.nbuf; i++)
+            ctx.buf[i].destroy();
+        rt.destroy();
+        if (st.cmds == 0)
+            return rc;
+        if (fence)
+            (void)fence->signal();
+        return 0;
+    }
+    return rc;
 }
 
 int CommandList::present(const RenderTarget &rt, const Rect *damage)

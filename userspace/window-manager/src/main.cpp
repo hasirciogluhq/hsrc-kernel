@@ -19,16 +19,16 @@ extern "C" void exec_main(void) {
   static kilim::Context kctx;
 
   while (wms::setup_dirs() < 0)
-    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 1);
+    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 5);
 
   while (device.init() < 0)
-    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 1);
+    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 5);
   wms::g_dev = &device;
   wms::g_screen_w = (int)device.caps().width;
   wms::g_screen_h = (int)device.caps().height;
 
   while (kctx.init(&device) < 0)
-    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 1);
+    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 5);
 
   memset(wms::g_slots, 0, sizeof(wms::g_slots));
 

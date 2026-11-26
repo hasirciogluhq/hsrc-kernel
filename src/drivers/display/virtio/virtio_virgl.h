@@ -3,7 +3,7 @@
 
 #include "virtio_ring.h"
 #include "virtio_gpu.h"
-#include <drivers/display/gpu_cmd.h>
+#include <kernel/contracts/display_cmd.h>
 #include <kernel/types.h>
 
 /*

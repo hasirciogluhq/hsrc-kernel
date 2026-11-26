@@ -5,7 +5,7 @@
 
 /*
  * Reed — low-level graphics client (Vulkan-portable surface).
- * Pipeline: Reed → SYS_DISP_CALL → display.kmod → GpuProvider.
+ * Pipeline: Reed → SYS_DISP_CALL → DisplayController (REED) → GpuProvider.
  * Reed NEVER rasterizes; it only records commands and submits.
  */
 
@@ -266,10 +266,10 @@ public:
     void blit(const Texture2D &src, RenderTarget &dst, int32_t dst_x, int32_t dst_y,
               const Rect *src_rect = nullptr, BlendMode blend = BlendMode::Alpha);
 
-    /* DISP_OP_SUBMIT → display.kmod → GpuProvider (VirGL / HW). */
+    /* DISP_OP_SUBMIT → DisplayController → GPU driver (VirGL / HW). */
     int submit(Fence *fence = nullptr);
 
-    /* Present RT to scanout via GpuProvider. */
+    /* Present RT to scanout through the GPU driver. */
     int present(const RenderTarget &rt, const Rect *damage = nullptr);
 
     void set_device(Device *d) { dev_ = d; }
@@ -282,6 +282,7 @@ private:
     bool recording_;
     bool ended_;
     uint32_t draw_calls_;
+    uint32_t target_handle_; /* bound render target (CPU fallback head) */
     uint32_t cmd_len_;
     uint8_t cmd_[kCmdCap];
 
@@ -293,7 +294,7 @@ public:
     Device();
     ~Device();
 
-    /* Initialize against display.kmod. No heap. */
+    /* Initialize against DisplayController (REED). No heap. */
     int init();
     void destroy();
 
@@ -318,11 +319,128 @@ public:
      */
     Texture2D adopt_texture(uint32_t handle);
 
+    /* Wrap an imported buffer handle (bundle payloads, cross-process data). */
+    Buffer adopt_buffer(uint32_t handle, BufferKind kind = BufferKind::Vertex);
+
+    /* Wrap an imported render-target handle (its colour texture is adopted). */
+    RenderTarget adopt_render_target(uint32_t handle);
+
     /* Cross-process share: import token → local Texture2D (adopt). */
     Texture2D import_texture(uint32_t token);
 
     /* Screen-sized RGBA8 RT helper for fullscreen present. */
     RenderTarget create_swapchain_target();
+
+    /*
+     * Connectors, modes and atomic commit.
+     * Userspace only sees ids: fb_id is the framebuffer token, never a
+     * kernel address.
+     */
+    struct ConnectorInfo {
+        uint32_t connector_id;
+        uint32_t connected;
+        uint32_t type;        /* disp_connector_type */
+        uint32_t mode_count;
+        uint32_t crtc_id;
+        uint32_t fb_id;
+        uint32_t mm_width;
+        uint32_t mm_height;
+        char     name[16];
+    };
+
+    struct ModeInfo {
+        uint32_t width;
+        uint32_t height;
+        uint32_t refresh_mhz;
+        uint32_t flags;       /* DISP_MODE_* */
+    };
+
+    struct CommitResult {
+        int      status;      /* DISP_COMMIT_* */
+        uint32_t fence_id;    /* flip fence, 0 = completed synchronously */
+    };
+
+    int connector_count();
+    /* Slot `index`; returns -1 (out->connector_id == 0) past the last one. */
+    int query_connector(uint32_t index, ConnectorInfo *out);
+    /* Mode `index` of a connector; returns -1 when there is no such mode. */
+    int query_mode(uint32_t connector_id, uint32_t index, ModeInfo *out);
+
+    /*
+     * Atomic commit: the single way to change what is on screen.
+     *   fb == 0            → turn the connector off
+     *   mode_index == kKeepMode → keep the current mode, just flip
+     */
+    static constexpr uint32_t kKeepMode = 0xffffffffu;
+    int commit(uint32_t connector_id, uint32_t fb_handle, uint32_t mode_index,
+               uint32_t flags, CommitResult *out);
+
+    /*
+     * ---- 3D path: contexts + queue submission ---------------------------
+     *
+     * This is the pair a Vulkan driver needs from the kernel: an isolated
+     * context (device/queue family) and a submit that carries dependencies.
+     */
+    static constexpr uint32_t kEngine3D      = DISP_ENGINE_3D;
+    static constexpr uint32_t kEngineCopy    = DISP_ENGINE_COPY;
+    static constexpr uint32_t kEngineCompute = DISP_ENGINE_COMPUTE;
+
+    struct Context {
+        uint32_t id = 0;
+        bool valid() const { return id != 0; }
+    };
+
+    struct QueueSubmit {
+        uint32_t    ctx;
+        const void *cmds;
+        uint32_t    size;
+        uint32_t    wait_fence;    /* 0 = none */
+        uint32_t    signal_fence;  /* 0 = none */
+    };
+
+    Context create_context(uint32_t engine, uint32_t priority = 8);
+    void    destroy_context(Context &ctx);
+    /* Submit a raw command stream on a context; real blocking wait first. */
+    int     submit_queue(const QueueSubmit &s);
+
+    /*
+     * ---- render bundles (portable command IR) ---------------------------
+     *
+     * A raw stream references process-local handles. A bundle carries a
+     * resource table of export tokens + commands that reference slots, so it
+     * can be submitted to the GPU (this process) or read by another process
+     * (the CPU rasterizer) with DISP_OP_BUNDLE_BIND.
+     */
+    struct BundleResource {
+        uint32_t slot;   /* referenced by the commands */
+        uint32_t kind;   /* DISP_RES_BUFFER / TEXTURE / RT */
+        uint32_t token;  /* export token of the handle */
+    };
+
+    /* Build a bundle into `dst`: returns total bytes or -1. */
+    int build_bundle(void *dst, uint32_t cap, const BundleResource *res,
+                     uint32_t res_count, const void *cmds, uint32_t cmd_len);
+
+    /* GPU path: resolve tokens, translate slots, submit. */
+    int submit_bundle(const void *bundle, uint32_t size, uint32_t ctx_id,
+                      uint32_t wait_fence, uint32_t signal_fence);
+
+    /* CPU path: resolve a bundle token into a handle of this process. */
+    int bind_bundle_resource(uint32_t token, uint32_t *handle);
+
+    /*
+     * Surface bus: named cross-process handle rendezvous
+     * (app scene → rasterizer → WM surface).
+     */
+    int publish(const char *name, uint32_t handle, uint32_t *token);
+    int lookup(const char *name, uint32_t *token);
+
+    /*
+     * Open a registered framebuffer by id. Returns an RGBA8 texture that
+     * aliases the scanout buffer (compositor read path). The address is
+     * mapped only because you asked for it here.
+     */
+    Texture2D open_framebuffer(uint32_t fb_id);
 
 private:
     friend class CommandList;

@@ -67,6 +67,79 @@ static uint32_t mm_pick_va(process_t *lead, size_t bytes)
     }
 }
 
+/* Map one page of a VMA's contiguous backing, if it is not mapped yet. */
+static int fault_map_vma_page(process_t *lead, const vma_t *v, uint32_t va)
+{
+    uint32_t off, pa;
+
+    if (!lead || !lead->as || !v || !v->pages)
+        return -1;
+    if (va < v->start || va >= v->end)
+        return -1;
+    if (vmm_va_to_pa(lead->as, va))
+        return 0; /* already mapped */
+    off = va - v->start;
+    if (off / PAGE_SIZE >= v->npages)
+        return -1;
+    pa = (uint32_t)(uintptr_t)v->pages + (off & ~(PAGE_SIZE - 1u));
+    return vmm_map_pages(lead->as, va, pa, 1, VMM_USER | VMM_WRITE);
+}
+
+/* Grow the user stack down inside its reserve (contiguous backing). */
+static int fault_grow_stack(process_t *lead, uint32_t va)
+{
+    uint32_t low, pa;
+
+    if (!lead || !lead->as || !lead->ustack_base || !lead->ustack_size)
+        return -1;
+    low = USER_STACK_TOP - lead->ustack_size;
+    if (va < low || va >= USER_STACK_TOP)
+        return -1;
+    if (vmm_va_to_pa(lead->as, va))
+        return 0;
+    pa = (uint32_t)(uintptr_t)lead->ustack_base + (va - low);
+    pa &= ~(PAGE_SIZE - 1u);
+    /* Zero the page: a grown stack page must not expose stale heap bytes. */
+    memset((void *)(uintptr_t)pa, 0, PAGE_SIZE);
+    return vmm_map_pages(lead->as, va & ~(PAGE_SIZE - 1u), pa, 1,
+                         VMM_USER | VMM_WRITE);
+}
+
+int mm_fault(struct process *p, uint32_t va, uint32_t err)
+{
+    process_t *lead;
+    vma_t *vmas;
+    uint32_t page = va & ~(PAGE_SIZE - 1u);
+    int i;
+
+    if (!p || !p->is_user)
+        return -1;
+    lead = process_leader(p);
+    if (!lead || !lead->as)
+        return -1;
+
+    /* A write into a read-only mapping is never "not mapped yet". */
+    if ((err & 0x2u) && (err & 0x1u))
+        return -1;
+
+    vmas = proc_vmas(p);
+    if (vmas) {
+        for (i = 0; i < VMA_MAX; i++) {
+            if (!vmas[i].used)
+                continue;
+            if (page < vmas[i].start || page >= vmas[i].end)
+                continue;
+            if (fault_map_vma_page(lead, &vmas[i], page) == 0)
+                return 0;
+            return -1;
+        }
+    }
+
+    if (fault_grow_stack(lead, page) == 0)
+        return 0;
+    return -1;
+}
+
 long mm_mmap(process_t *p, uint32_t addr, size_t len, int prot, int flags,
              int vfs_fd, off_t off)
 {

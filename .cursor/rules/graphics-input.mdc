@@ -1,6 +1,6 @@
 ---
 description: Input, interrupt, and latency rules for graphics stack
-globs: src/drivers/input/**,src/drivers/display/**,src/kernel/**,userspace/sdk/**,userspace/window-manager/**
+globs: src/drivers/input/**,src/drivers/display/**,src/subsystems/graphics/**,src/kernel/**,userspace/sdk/**,userspace/window-manager/**
 alwaysApply: false
 ---
 

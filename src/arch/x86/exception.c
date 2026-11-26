@@ -1,4 +1,6 @@
 #include <drivers/console/serial.h>
+#include <kernel/log.h>
+#include <kernel/mm.h>
 #include <kernel/process.h>
 #include <kernel/types.h>
 
@@ -8,44 +10,49 @@ typedef struct {
     uint32_t eip, cs, eflags;
 } exc_regs_t;
 
+/*
+ * Vector 14 is a *resolvable* condition for user threads: the stack reserve
+ * faults in page by page, and a VMA page that was never touched gets mapped
+ * from its backing. Only what mm_fault() refuses is a real fault.
+ */
+static int user_page_fault(exc_regs_t *r, process_t *p)
+{
+    uint32_t va = 0;
+
+    __asm__ volatile("mov %%cr2, %0" : "=r"(va));
+    if (!p || !p->is_user || (r->cs & 3) != 3)
+        return -1;
+    if (mm_fault(p, va, r->err_code) == 0)
+        return 0;
+
+    kerr("[exc] page fault pid=%u va=0x%x err=0x%x eip=0x%x\n",
+             (uint32_t)p->tid, va, r->err_code, r->eip);
+    return -1;
+}
+
 void exc_dispatch(exc_regs_t *r)
 {
     process_t *p = process_current();
-    uint32_t cr2 = 0;
 
-    if (r->int_no == 14)
-        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    if (r->int_no == 14 && user_page_fault(r, p) == 0)
+        return; /* instruction retries: the page is there now */
 
-    klog("\n[exc] FATAL vector=");
-    serial_print_uint(r->int_no);
-    klog(" err=");
-    serial_print_hex(r->err_code);
-    klog(" eip=");
-    serial_print_hex(r->eip);
+    kerr("\n[exc] FATAL vector=%u err=0x%x eip=0x%x cs=0x%x\n",
+             r->int_no, r->err_code, r->eip, r->cs);
     if (r->int_no == 14) {
-        klog(" cr2=");
-        serial_print_hex(cr2);
+        uint32_t cr2 = 0;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        kwarn("[exc] cr2=0x%x\n", cr2);
     }
-    klog(" cs=");
-    serial_print_hex(r->cs);
-    klog(" eflags=");
-    serial_print_hex(r->eflags);
-    klog("\n[exc] eax=");
-    serial_print_hex(r->eax);
-    klog(" ebx=");
-    serial_print_hex(r->ebx);
-    klog(" ecx=");
-    serial_print_hex(r->ecx);
-    klog(" edx=");
-    serial_print_hex(r->edx);
-    klog("\n[exc] proc=");
-    klog(p && p->name[0] ? p->name : "(none)");
-    klog("\n");
+    kwarn("[exc] eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x proc=%s\n", r->eax,
+             r->ebx, r->ecx, r->edx,
+             (p && p->name[0]) ? p->name : "(none)");
 
     /* User fault: tear down the process and keep the rest of the OS alive.
      * Kernel faults still halt - those are not recoverable here. */
     if (p && p->is_user && (r->cs & 3) == 3) {
-        klog("[exc] killing user process\n");
+        kerr("[exc] killing user process %s tid=%u\n",
+                 p->name[0] ? p->name : "?", (uint32_t)p->tid);
         process_exit(139);
     }
 

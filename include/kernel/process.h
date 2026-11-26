@@ -107,6 +107,7 @@ typedef struct process {
     int          cpu;          /* logical CPU currently running this OS thread (-1 if none) */
     int          home_cpu;     /* soft pack: preferred logical CPU for this app (-1 = unset) */
     int          cpu_affinity; /* hard pin: -1 = any logical CPU; else only that id */
+    int          priority;     /* scheduling priority, PROC_PRIO_MIN..MAX */
     int          kill_pending; /* remote kill request observed at schedule() */
     struct process *group;     /* NULL = process leader; else owning process */
     void        *thread_arg;   /* arg for user thread entry(void *) */
@@ -166,6 +167,14 @@ pid_t process_getpid(void);  /* process group / leader pid */
 pid_t process_getppid(void);
 pid_t process_gettid(void);  /* current thread id */
 process_t *process_leader(process_t *p);
+/* Scheduling priority: higher runs first; equal priorities round-robin. */
+#define PROC_PRIO_MIN 0
+#define PROC_PRIO_DEF 8
+#define PROC_PRIO_MAX 15
+int  process_clamp_priority(int prio);
+int  process_set_priority(pid_t tid, int prio); /* tid 0 = current thread */
+int  process_get_priority(pid_t tid);
+
 /* Runtime per-process thread cap (= online HW threads, clamped). */
 int   process_threads_max(void);
 pid_t process_thread_create(void (*entry)(void *), void *arg);

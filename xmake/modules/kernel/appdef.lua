@@ -6,7 +6,7 @@ The kernel ELF loader maps PT_LOAD into a private address space at that VA.
 Output is a plain ELF32 ET_EXEC named *.exec on disk.
 --]]
 
-kGuiLibs = {"sdk-wm", "sdk-kilim", "sdk-reed"}
+kGuiLibs = {"sdk-wm", "sdk-kilim", "sdk-reed", "sdk-sw"}
 
 function define_app(name, files, incs, flags, needed, extra_libs)
     local ROOT = os.projectdir()

@@ -130,12 +130,15 @@ void compose_frame(kilim::Context &k) {
   }
 
   if (!g_compose_dirty) {
-    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 1);
+    /* Bounded wait: client requests arrive as files in /tmp/wm/in, so an
+     * infinite wait would only wake on mouse/keyboard and never service a
+     * window that was created at boot. ~5 ticks ≈ 17 ms. */
+    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 5);
     return;
   }
 
   if (k.begin_frame() < 0) {
-    (void)hsrc::sdk::syscall3(SYS_INPUT_WAIT, -1, 0, 1);
+    hsrc::sdk::sleep(2);
     return;
   }
 

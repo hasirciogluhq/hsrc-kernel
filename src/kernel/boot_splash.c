@@ -1,9 +1,11 @@
 #include <drivers/console/serial.h>
-#include <drivers/display/display.h>
+#include <kernel/contracts/display.h>
+#include <kernel/types/display.h>
 #include <kernel/boot_splash.h>
 #include <kernel/heap.h>
 #include <kernel/time.h>
 #include <kernel/types.h>
+#include <kernel/string.h>
 
 /*
  * Minimal boot loader: white progress arc on solid black.
@@ -292,7 +294,7 @@ static void draw_fill_arc(uint32_t *fb, uint32_t stride, uint32_t w, uint32_t h,
 }
 
 void boot_splash_show(void) {
-  display_ops_t *ops = display_active();
+  display_sink_info_t sink;
   display_mode_t mode;
   uint32_t *fb;
   uint32_t pixels;
@@ -303,10 +305,15 @@ void boot_splash_show(void) {
   uint64_t last_draw_ms;
   int own_fb = 0;
 
-  if (!ops || !ops->get_mode || !ops->present)
+  if (display_controller_sink(&sink) == DISPLAY_SINK_NONE)
     return;
-  if (ops->get_mode(&mode) < 0 || !mode.width || !mode.height)
-    return;
+  memset(&mode, 0, sizeof(mode));
+  mode.width = sink.width;
+  mode.height = sink.height;
+  mode.pitch = sink.pitch;
+  mode.bpp = 32;
+  mode.bytes_per_pixel = 4;
+  mode.addr = NULL; /* the sink owns the framebuffer; splash draws in RAM */
   if (mode.bpp != 32 && mode.bytes_per_pixel != 4)
     return;
 
@@ -366,7 +373,8 @@ void boot_splash_show(void) {
 
     draw_fill_arc(fb, mode.width, mode.width, mode.height, cx, cy, pct,
                   rot_ang);
-    (void)ops->present(fb, mode.width);
+    (void)display_controller_present(fb, mode.width, mode.height, mode.width,
+                                     0, 0, mode.width, mode.height);
   }
 
   /* Handoff: leave desktop backdrop so post-splash isn't a black void. */
@@ -375,7 +383,8 @@ void boot_splash_show(void) {
     for (i = 0; i < pixels; i++)
       fb[i] = desktop;
 
-    (void)ops->present(fb, mode.width);
+    (void)display_controller_present(fb, mode.width, mode.height, mode.width,
+                                     0, 0, mode.width, mode.height);
   }
 
   if (own_fb)

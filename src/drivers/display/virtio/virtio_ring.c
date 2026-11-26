@@ -2,7 +2,7 @@
 #include <kernel/heap.h>
 #include <kernel/string.h>
 #include <kernel/vmm.h>
-#include <drivers/console/vga.h>
+#include <drivers/console/serial.h>
 
 /*
  * Virtio modern PCI + virtqueue — complex transport only.
@@ -181,7 +181,7 @@ static int negotiate_features(virtio_ring_t *vr)
     mmio_w32(vr->common + 0, 1);
     feats_hi = mmio_r32(vr->common + 4);
     if (!(feats_hi & want_hi)) {
-        vga_print("virtio: no VERSION_1\n");
+        klog("virtio: no VERSION_1\n");
         return -1;
     }
     /* Always request VIRGL for ring SUBMIT_3D (host must offer it). */
@@ -192,13 +192,13 @@ static int negotiate_features(virtio_ring_t *vr)
     mmio_w32(vr->common + 12, want_hi);
     virtio_ring_set_status(vr, (uint8_t)(virtio_ring_get_status(vr) | VIRTIO_STATUS_FEATURES_OK));
     if (!(virtio_ring_get_status(vr) & VIRTIO_STATUS_FEATURES_OK)) {
-        vga_print("virtio: FEATURES_OK rejected\n");
+        klog("virtio: FEATURES_OK rejected\n");
         return -1;
     }
     if (g_gpu_features_lo & (1u << VIRTIO_GPU_F_VIRGL))
-        vga_print("virtio: VIRGL feature ok\n");
+        klog("virtio: VIRGL feature ok\n");
     else
-        vga_print("virtio: VIRGL feature missing (need virtio-gpu-gl + virglrenderer)\n");
+        klog("virtio: VIRGL feature missing (need virtio-gpu-gl + virglrenderer)\n");
     return 0;
 }
 
@@ -216,7 +216,7 @@ int virtio_ring_init(virtio_ring_t *vr, const pci_device_t *pci)
     if (pci_enable_bus_master(&vr->pci) < 0)
         return -1;
     if (parse_caps(vr) < 0) {
-        vga_print("virtio: modern caps missing\n");
+        klog("virtio: modern caps missing\n");
         return -1;
     }
     virtio_ring_set_status(vr, 0);
@@ -382,7 +382,7 @@ int virtio_ring_submit(virtio_ring_t *vr,
             return 0;
         }
     }
-    vga_print("virtio: queue timeout\n");
+    klog("virtio: queue timeout\n");
     free_desc_chain(vr, head);
     return -1;
 }

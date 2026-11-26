@@ -2,7 +2,7 @@
 #include <kernel/string.h>
 #include <kernel/heap.h>
 #include <kernel/module.h>
-#include <kernel/disp_api.h>
+#include <kernel/contracts/display.h>
 #include <kernel/vfs_api.h>
 #include <kernel/block_api.h>
 #include <kernel/netif.h>
@@ -11,14 +11,18 @@
 #include <kernel/initrd_store.h>
 #include <kernel/process.h>
 #include <kernel/proc_mem.h>
+#include <kernel/klock.h>
+#include <kernel/log.h>
+#include <kernel/irq.h>
 #include <kernel/sync.h>
+#include <kernel/time.h>
 #include <kernel/scheduler.h>
 #include <kernel/vmm.h>
 #include <arch/x86/irq.h>
 #include <drivers/driver.h>
 #include <drivers/bus/pci.h>
-#include <drivers/display/display.h>
-#include <drivers/display/gpu.h>
+#include <kernel/types/display.h>
+#include <kernel/contracts/display_kmd.h>
 #include <drivers/console/vga.h>
 #include <drivers/console/serial.h>
 #include <drivers/input/mouse.h>
@@ -76,21 +80,55 @@ static const ksym_t g_ksyms[] = {
     { "pci_find_class",     (void *)pci_find_class },
     { "pci_enumerate",      (void *)pci_enumerate },
 
-    { "display_register",   (void *)display_register },
-    { "display_unregister", (void *)display_unregister },
-    { "display_active",     (void *)display_active },
-    { "display_get_screen_size", (void *)display_get_screen_size },
-    { "display_boot_log",   (void *)display_boot_log },
 
-    { "gpu_framework_init", (void *)gpu_framework_init },
-    { "gpu_provider_register", (void *)gpu_provider_register },
-    { "gpu_provider_unregister", (void *)gpu_provider_unregister },
-    { "gpu_provider_active", (void *)gpu_provider_active },
-    { "gpu_get_screen_size", (void *)gpu_get_screen_size },
-    { "gpu_provider_register_display", (void *)gpu_provider_register_display },
+    /* GPU kernel driver (KMD) contract — drivers call these from kmod_init. */
+    { "display_controller_gpu_register",   (void *)display_controller_gpu_register },
+    { "display_controller_gpu_unregister", (void *)display_controller_gpu_unregister },
+    { "display_controller_gpu_active",     (void *)display_controller_gpu_active },
+    { "display_controller_gpu_count",      (void *)display_controller_gpu_count },
+    { "display_controller_gpu_at",         (void *)display_controller_gpu_at },
+    { "display_controller_gpu_irq",        (void *)display_controller_gpu_irq },
+    { "display_timing_dmt",                (void *)display_timing_dmt },
+    { "display_controller_sink",            (void *)display_controller_sink },
+    { "display_controller_boot_sink",       (void *)display_controller_boot_sink },
+    { "display_controller_present",         (void *)display_controller_present },
+    { "display_controller_connector_count", (void *)display_controller_connector_count },
+    { "display_controller_connector_get",   (void *)display_controller_connector_get },
+    { "display_controller_connector_modes", (void *)display_controller_connector_modes },
+    { "display_controller_sink_reselect",   (void *)display_controller_sink_reselect },
 
-    { "disp_api_register",  (void *)disp_api_register },
-    { "disp_api_get",       (void *)disp_api_get },
+    { "display_controller_api_register",  (void *)display_controller_api_register },
+    { "display_controller_api_get",       (void *)display_controller_api_get },
+    /* ---- kernel API: memory, logging, locks, events, time, IRQ ---------- */
+    { "kzalloc",            (void *)kzalloc },
+    { "kcalloc",            (void *)kcalloc },
+    { "krealloc",           (void *)krealloc },
+    { "kstrdup",            (void *)kstrdup },
+    { "ksnprintf",          (void *)ksnprintf },
+    { "klogf",              (void *)klogf },
+    { "klogf_cat",          (void *)klogf_cat },
+    { "klog_set_level",     (void *)klog_set_level },
+    { "klog_level",         (void *)klog_level },
+    { "kpanic",             (void *)kpanic },
+    { "klock_init",         (void *)klock_init },
+    { "klock_acquire",      (void *)klock_acquire },
+    { "klock_release",      (void *)klock_release },
+    { "kevent_create",      (void *)kevent_create },
+    { "kevent_destroy",     (void *)kevent_destroy },
+    { "kevent_wait",        (void *)kevent_wait },
+    { "kevent_signal",      (void *)kevent_signal },
+    { "kevent_broadcast",   (void *)kevent_broadcast },
+    { "time_mono_nsec_now", (void *)time_mono_nsec_now },
+    { "time_utc_nsec_now",  (void *)time_utc_nsec_now },
+    { "time_rdtsc",         (void *)time_rdtsc },
+    { "scheduler_tick_us",  (void *)scheduler_tick_us },
+    { "scheduler_life_ticks", (void *)scheduler_life_ticks },
+    { "irq_request",        (void *)irq_request },
+    { "irq_free",           (void *)irq_free },
+    { "irq_mask",           (void *)irq_mask },
+    { "irq_unmask",         (void *)irq_unmask },
+    { "irq_handler_count",  (void *)irq_handler_count },
+    { "display_console_hold",                 (void *)display_console_hold },
     { "input_event_notify", (void *)input_event_notify },
     { "input_event_seq",    (void *)input_event_seq },
 
@@ -129,6 +167,8 @@ static const ksym_t g_ksyms[] = {
     { "process_suspend",    (void *)process_suspend },
     { "process_block",      (void *)process_suspend },
     { "process_wake",       (void *)process_wake },
+    { "process_set_priority", (void *)process_set_priority },
+    { "process_get_priority", (void *)process_get_priority },
     { "schedule",           (void *)schedule },
     { "vmm_map_buf_user",   (void *)vmm_map_buf_user },
     { "proc_register_open_hook",   (void *)proc_register_open_hook },

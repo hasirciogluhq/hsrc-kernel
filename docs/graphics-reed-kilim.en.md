@@ -9,7 +9,7 @@ Active graphics architecture for mykernel. Legacy `dx` / `mkdx` / `gfx.hpp` / `S
 | **Reed** | OpenGL / D3D device | FBO/backbuffer, command buffer, submit, present |
 | **Kilim** | ImGui DrawList | High-level quads/text/widgets → Reed cmds |
 | **WM** | Compositor | Import app FBOs, compose via Reed blit, sole scanout |
-| **GpuProvider** | GPU driver | **All** raster / blit / compose pixel work |
+| **GPU driver** | GPU driver | **All** raster / blit / compose pixel work |
 
 **Hard rule:** userspace (Reed / Kilim / apps) **never** writes framebuffer pixels. CPU may upload textures/buffers only. Softpipe / CPU raster / `gpu_soft` are **forbidden**.
 
@@ -21,7 +21,7 @@ Application
   reed::Device        — create FBO, record cmds, submit
         │
         ▼  SYS_DISP_CALL (296)  DISP_OP_SUBMIT / SCANOUT
-display.kmod          — handles + resolve → GpuProvider
+DisplayController — handles + resolve → GPU driver
         │
         ▼  gpu_submit / present
 display_virtio (VirGL SUBMIT_3D)   preferred — GPU_CAP_HW_SUBMIT
@@ -32,25 +32,25 @@ display_bga                        scanout/present only (no 3D)
 - **Client apps** only `kilim::commit_frame` (export + attach); they **must not** scanout.
 - **os-shell** owns the wallpaper (background surface); menubar/dock v1 is WM chrome.
 
-`gui_stack_ready()` = `display_active() && disp_api_get() && gpu_provider_active() with GPU_CAP_HW_SUBMIT`. Without HW 3D → **kshell** (B24).
+`gui_stack_ready()` = `display_controller_sink() != NONE && display_controller_api_get()` and the active GPU driver advertising `GPU_CAP_HW_SUBMIT`. Without HW 3D → **kshell** (B24).
 
 ## Frame flow (DX11-ish)
 
 1. Reed opens / binds an FBO (`create_render_target` / swapchain target).
 2. Kilim `begin_frame` → clear + drawlist open.
 3. App/Kilim emit draws (`fill_rect` → Reed `draw`); cmds go into Reed command buffer.
-4. `commit_frame` / `end_frame` → `DISP_OP_SUBMIT` → **GpuProvider::gpu_submit** (VirGL on host).
+4. `commit_frame` / `end_frame` → `DISP_OP_SUBMIT` → **GPU driver::gpu_submit** (VirGL on host).
 5. WM imports app surface tokens, `blit` into its FBO (also via submit), then `present` / scanout.
 
 ## Kernel / display
 
 | Piece | Location | Role |
 |-------|----------|------|
-| VirGL 3D | `providers/virtio/virtio_virgl.c` | CLEAR / DRAW / BLIT via `SUBMIT_3D` |
-| Virtio 2D | `providers/virtio/virtio_cmd.c` | PRESENT + scanout ring cmds |
-| Bridge | `display.c`, `gpu.c` | provider pick; `display_ops.gpu_caps` → `GPU_CAP_*` |
+| VirGL 3D | `src/drivers/display/virtio/virtio_virgl.c` | CLEAR / DRAW / BLIT via `SUBMIT_3D` |
+| Virtio 2D | `src/drivers/display/virtio/virtio_gpu.c` | PRESENT + scanout ring cmds |
+| Registry | `src/subsystems/graphics/kms.c` | GPU driver pick by priority; `gpu_driver_ops_t.caps` (`GPU_CAP_*`) |
 | Orchestrator | `display_mod.c` | `SYS_DISP_CALL` — **no** pixel loops |
-| BGA | `providers/bga/*` | LFB present only; 3D cmds return -1 |
+| BGA | `src/drivers/display/bga/*` | LFB present only; 3D cmds return -1 |
 
 ### VirGL path
 
@@ -96,3 +96,58 @@ Default resolution: **1920×1080**.
 ## Related rules
 
 `.cursor/rules/graphics-*.mdc`, `kernel-gui-disk.mdc`, `kernel-asm-locking.mdc`.
+
+## Outputs & sinks (DisplayController)
+
+Two kernel-side facts the controller owns:
+
+- **Sink** — where the finished frame lands. At boot the framebuffer the
+  bootloader handed over (`bootfb`) is registered immediately. Once a GPU
+  driver reports a connected port, the sink switches to it (then to a bare
+  bare GPU driver mode if no port is registered yet).
+- **Outputs** — GPU kernel drivers scan their own ports at load and again from
+  the timer IRQ (throttled, `display_controller_output_poll`) and register
+  what they find: connected/active, mode, refresh rate and the framebuffer
+  they scan out from.
+
+Framebuffers never reach userspace as addresses. The controller assigns an
+`fb_id` per output; userspace enumerates ids (`DISP_OP_OUTPUT`) and must ask
+for the buffer explicitly (`DISP_OP_FB_OPEN`) to get a mappable RGBA8 texture
+— the compositor path. Nothing is mapped unless requested.
+
+## Where the code lives
+
+```
+include/kernel/contracts/display.h        DisplayController objects + API
+include/kernel/contracts/display_kmd.h    GPU kernel driver (KMD) contract
+include/kernel/contracts/display_cmd.h    resolved command IR (controller → KMD)
+include/kernel/types/display.h            display_mode_t / display_rect_t
+
+src/subsystems/graphics/display.c         core: boot FB, sinks, present, tick
+src/subsystems/graphics/kms.c             GPU drivers, connectors, CRTCs, commit
+src/subsystems/graphics/resource.c        handles, fences, tokens, REED stream
+src/subsystems/graphics/edid.c            EDID/CEA + VESA DMT timings
+
+src/drivers/display/virtio/               virtio-gpu KMD (display_virtio.kmod)
+src/drivers/display/bga/                  Bochs VBE KMD (display_bga.kmod)
+
+userspace/sdk/reed                         REED (UMD-side client)
+userspace/window-manager                   compositor
+userspace/rasterizer                       CPU rasterizer (software path)
+```
+
+Pipeline with both renderers:
+
+```
+app ──publish("scene.<app>")──► rasterizer (CPU: clip + rasterize + depth)
+  │                                    │ publish("surface.<app>")
+  └─ REED cmd stream ──► GPU ──────────┤
+                                       ▼
+                        window-manager (composite, clipping, damage)
+                                       ▼
+                        DisplayController atomic commit → KMD flip
+```
+
+The WM can consume a GPU-rendered surface (REED submit → render target) or a
+CPU surface (rasterizer publish) — both arrive as texture handles via the
+surface bus, so compositing is renderer-agnostic.

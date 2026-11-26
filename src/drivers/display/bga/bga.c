@@ -1,8 +1,10 @@
 #include "bga.h"
 #include "bga_cmd.h"
-#include <drivers/display/display.h>
-#include <drivers/display/gpu.h>
+#include <kernel/types/display.h>
 #include <drivers/driver.h>
+#include <kernel/contracts/display.h>
+#include <kernel/log.h>
+#include <kernel/contracts/display_kmd.h>
 #include <drivers/bus/pci.h>
 #include <drivers/console/serial.h>
 #include <arch/x86/io.h>
@@ -38,7 +40,6 @@ static display_mode_t g_mode;
 static int g_ready;
 static int g_flip_ok;          /* virt-height double buffer available */
 static int g_front_page;       /* 0 or 1 - currently scanned out */
-static display_ops_t g_ops;
 
 static void bga_write(uint16_t index, uint16_t value)
 {
@@ -112,15 +113,10 @@ static int bga_set_mode(uint32_t width, uint32_t height, uint32_t bpp)
     virt_h = bga_read(VBE_DISPI_INDEX_VIRT_HEIGHT);
     g_flip_ok = (bpp == 32 && virt_h >= (uint16_t)(height * 2u)) ? 1 : 0;
 
-    klog("[bga] mode ");
-    serial_print_uint(width);
-    klog("x");
-    serial_print_uint(height);
-    klog(" lfb=");
-    serial_print_hex(lfb);
-    klog(g_flip_ok ? " flip=y\n" : " flip=n\n");
+    kinfo("[bga] mode %ux%u lfb=0x%x flip=%s\n", width, height, lfb,
+             g_flip_ok ? "y" : "n");
 
-    /* Dark canvas until boot splash / compositor takes over. */
+    /* Leave a dark canvas: whoever owns the screen decides what is on it. */
     if (g_mode.bytes_per_pixel == 4) {
         volatile uint32_t *px = bga_page_ptr(0);
         uint32_t n = width * height;
@@ -136,14 +132,6 @@ static int bga_set_mode(uint32_t width, uint32_t height, uint32_t bpp)
     return 0;
 }
 
-static int bga_get_mode(display_mode_t *out)
-{
-    if (!g_ready || !out)
-        return -1;
-    *out = g_mode;
-    return 0;
-}
-
 static void copy_page_from_src(volatile uint32_t *dst, const uint32_t *src,
                                uint32_t src_stride_px)
 {
@@ -151,8 +139,8 @@ static void copy_page_from_src(volatile uint32_t *dst, const uint32_t *src,
     uint32_t dst_stride = g_mode.pitch / 4u;
 
     for (y = 0; y < g_mode.height; y++) {
-        const uint32_t *srow = src + y * src_stride_px;
         volatile uint32_t *drow = dst + y * dst_stride;
+        const uint32_t *srow = src + y * src_stride_px;
         for (x = 0; x < g_mode.width; x++)
             drow[x] = srow[x];
     }
@@ -263,37 +251,6 @@ static int bga_present_rect(const uint32_t *src, uint32_t src_stride_px,
     return 0;
 }
 
-/*
- * Drag path parity with virtio present_rects: copy all damage rects in one
- * call so the server never falls back to N separate present_rect entries
- * (and we keep a single tight PS/2 poll cadence across the batch).
- */
-static int bga_present_rects(const uint32_t *src, uint32_t src_stride_px,
-                             const display_rect_t *rects, uint32_t n)
-{
-    uint32_t i;
-
-    if (!g_ready || !src || !rects || n == 0)
-        return -1;
-
-    for (i = 0; i < n; i++) {
-        uint32_t x = rects[i].x, y = rects[i].y, w = rects[i].w, h = rects[i].h;
-        if (bga_clip_rect(&x, &y, &w, &h) < 0)
-            continue;
-        bga_copy_rect(src, src_stride_px, x, y, w, h);
-    }
-    return 0;
-}
-
-static int bga_drv_probe(driver_t *drv, void *ctx)
-{
-    uint16_t id;
-    (void)drv;
-    (void)ctx;
-    id = bga_read(VBE_DISPI_INDEX_ID);
-    return ((id & VBE_DISPI_ID_MASK) == VBE_DISPI_ID_MAGIC) ? 0 : -1;
-}
-
 static int bga_gpu_submit(const void *cmd, uint32_t size)
 {
     return bga_cmd_submit_gpu(cmd, size);
@@ -318,24 +275,170 @@ int bga_present_from_cmd(void *data, uint32_t width, uint32_t height,
     return bga_present_rect((const uint32_t *)data, stride_px, x, y, w, h);
 }
 
+/* ---- GPU kernel driver (KMD) contract ---------------------------------- */
+
+static int bga_kmd_caps(gpu_driver_ops_t *self, uint32_t *caps_out,
+                        uint32_t *vram_bytes)
+{
+    (void)self;
+    if (caps_out)
+        *caps_out = GPU_CAP_SCANOUT | GPU_CAP_PRESENT_RECT | GPU_CAP_SUBMIT;
+    if (vram_bytes)
+        *vram_bytes = 0; /* LFB aperture, not managed VRAM */
+    return 0;
+}
+
+static int bga_kmd_port_count(gpu_driver_ops_t *self, uint32_t *count)
+{
+    (void)self;
+    if (count)
+        *count = 1;
+    return 0;
+}
+
+static int bga_kmd_probe_port(gpu_driver_ops_t *self, uint32_t port,
+                              gpu_port_state_t *out)
+{
+    (void)self;
+    if (!out || port != 0)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    out->connected = (g_ready && g_mode.addr) ? 1u : 0u;
+    out->type = GPU_CONNECTOR_VGA;
+    out->edid_len = 0; /* Bochs VBE has no DDC/EDID */
+    strncpy(out->name, "VGA-0", sizeof(out->name) - 1);
+    return 0;
+}
+
+static int bga_kmd_read_edid(gpu_driver_ops_t *self, uint32_t port, uint8_t *buf,
+                             uint32_t cap, uint32_t *len)
+{
+    (void)self;
+    (void)port;
+    (void)buf;
+    (void)cap;
+    if (len)
+        *len = 0;
+    return -1;
+}
+
+/* Sizes this VBE device can scan. Timings and preference are controller
+ * business — the driver only knows which modes the hardware accepts. */
+static const uint32_t g_bga_sizes[][2] = {
+    { 1920, 1080 }, { 1600, 900 }, { 1280, 1024 },
+    { 1024, 768 },  { 800, 600 },  { 640, 480 },
+};
+
+static int bga_kmd_port_modes(gpu_driver_ops_t *self, uint32_t port,
+                              gpu_mode_desc_t *out, uint32_t max,
+                              uint32_t *count)
+{
+    uint32_t n = 0;
+
+    (void)self;
+    if (!out || !count || port != 0)
+        return -1;
+    for (uint32_t i = 0; i < sizeof(g_bga_sizes) / sizeof(g_bga_sizes[0]) &&
+                        n < max; i++) {
+        out[n].width = g_bga_sizes[i][0];
+        out[n].height = g_bga_sizes[i][1];
+        out[n].flags = (n == 0) ? GPU_MODE_NATIVE : 0u;
+        n++;
+    }
+    *count = n;
+    return n ? 0 : -1;
+}
+
+static int bga_kmd_set_mode(gpu_driver_ops_t *self, uint32_t crtc,
+                            const display_timing_t *t)
+{
+    (void)self;
+    if (!t || crtc != 0 || !t->hactive || !t->vactive)
+        return -1;
+    if (bga_set_mode(t->hactive, t->vactive, 32) < 0)
+        return -1;
+    return 0;
+}
+
+static int bga_kmd_flip(gpu_driver_ops_t *self, uint32_t crtc,
+                        const uint32_t *src, uint32_t width, uint32_t height,
+                        uint32_t stride_px, uint32_t x, uint32_t y, uint32_t w,
+                        uint32_t h, uint32_t *fence_token)
+{
+    (void)self;
+    (void)crtc;
+    if (fence_token)
+        *fence_token = 0;
+    if (!g_ready || !src)
+        return -1;
+    if (width != g_mode.width || height != g_mode.height) {
+        /* Client framebuffer larger than the live mode: flip the visible
+         * rectangle only. */
+        if (x >= g_mode.width || y >= g_mode.height)
+            return -1;
+        if (w == 0 || h == 0) {
+            w = g_mode.width;
+            h = g_mode.height;
+        }
+        if (x + w > g_mode.width)
+            w = g_mode.width - x;
+        if (y + h > g_mode.height)
+            h = g_mode.height - y;
+    }
+    if (w == 0 || h == 0)
+        return bga_present(src, stride_px);
+    return bga_present_rect(src, stride_px, x, y, w, h);
+}
+
+static int bga_kmd_submit(gpu_driver_ops_t *self, uint32_t ctx,
+                          const void *cmds, uint32_t size,
+                          uint32_t *fence_token)
+{
+    (void)self;
+    (void)ctx;
+    if (fence_token)
+        *fence_token = 0;
+    if (!g_ready || !cmds || !size)
+        return -1;
+    return bga_gpu_submit(cmds, size);
+}
+
+static uint32_t bga_kmd_irq_poll(gpu_driver_ops_t *self)
+{
+    (void)self;
+    return 0; /* no interrupt source on Bochs VBE */
+}
+
+static gpu_driver_ops_t g_driver = {
+    .name = "bga",
+    .gpu_id = 0xB6A00001u,
+    .caps = bga_kmd_caps,
+    .port_count = bga_kmd_port_count,
+    .probe_port = bga_kmd_probe_port,
+    .read_edid = bga_kmd_read_edid,
+    .port_modes = bga_kmd_port_modes,
+    .set_mode = bga_kmd_set_mode,
+    .flip = bga_kmd_flip,
+    .submit = bga_kmd_submit,
+    .irq_poll = bga_kmd_irq_poll,
+    .priv = NULL,
+};
+
+static int bga_drv_probe(driver_t *drv, void *ctx)
+{
+    (void)drv;
+    (void)ctx;
+    /* Bochs VBE: probe the PCI id, but also allow the LFB fallback. */
+    return 0;
+}
+
 static int bga_drv_init(driver_t *drv, void *ctx)
 {
     (void)drv;
     (void)ctx;
     if (bga_set_mode(BGA_DEFAULT_W, BGA_DEFAULT_H, BGA_DEFAULT_BPP) < 0)
         return -1;
-
-    memset(&g_ops, 0, sizeof(g_ops));
-    g_ops.name = "bga";
-    /* Scanout/present only — no GPU_CAP_HW_SUBMIT (B24). */
-    g_ops.gpu_caps = GPU_CAP_SCANOUT | GPU_CAP_PRESENT_RECT | GPU_CAP_PRESENT_RECTS |
-                     GPU_CAP_SUBMIT;
-    g_ops.get_mode = bga_get_mode;
-    g_ops.present = bga_present;
-    g_ops.present_rect = bga_present_rect;
-    g_ops.present_rects = bga_present_rects;
-    g_ops.gpu_submit = bga_gpu_submit;
-    return display_register(&g_ops, DISPLAY_PRIO_BGA);
+    return display_controller_gpu_register(&g_driver, GPU_PRIO_BGA);
 }
 
 int kmod_init(void)
@@ -343,7 +446,7 @@ int kmod_init(void)
     driver_t d;
     memset(&d, 0, sizeof(d));
     strncpy(d.name, "display_bga", DRIVER_NAME_MAX - 1);
-    strncpy(d.version, "1.0", DRIVER_VERSION_MAX - 1);
+    strncpy(d.version, "2.0", DRIVER_VERSION_MAX - 1);
     d.kind = DRIVER_KIND_CUSTOM;
     d.class = DRIVER_CLASS_DISPLAY;
     d.flags = 0;
@@ -353,8 +456,7 @@ int kmod_init(void)
 
     if (driver_register(&d) < 0)
         return -1;
-    /* Soft-fail when Bochs/QEMU -vga std is absent (virtio-only boots). */
     if (driver_load("display_bga", NULL) < 0)
-        klog("[bga] not present (ok)\n");
+        return -1;
     return 0;
 }

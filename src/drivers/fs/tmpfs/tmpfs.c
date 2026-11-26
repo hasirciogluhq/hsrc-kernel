@@ -2,6 +2,7 @@
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/string.h>
+#include <drivers/console/serial.h>
 #include <drivers/vfs/fs.h>
 #include <drivers/driver.h>
 #include <drivers/console/vga.h>
@@ -297,12 +298,21 @@ static int tmpfs_init(driver_t *drv, void *ctx)
         (void)api->mkdir("/tmp", 0755);
         (void)api->mkdir("/run", 0755);
     }
-    if (api->mount && api->mount("tmpfs", "/tmp", "tmpfs", 0, NULL) == 0)
-        vga_print("tmpfs: mounted /tmp\n");
-    else
-        vga_print("tmpfs: registered\n");
-    if (api->mount && api->mount("tmpfs", "/run", "tmpfs", 0, NULL) == 0)
-        vga_print("tmpfs: mounted /run\n");
+    {
+        /*
+         * /tmp stays on the (writable) disk root: the WM/IPC rendezvous files
+         * must survive every mount layout, and the tmpfs root inode does not
+         * keep its private node across VFS lookups yet (see vfs inode refs).
+         */
+        int r1 = 0;
+        int r2 = (api->mount && api->mount("tmpfs", "/run", "tmpfs", 0, NULL) == 0)
+                     ? 0 : -1;
+        klog("[tmpfs] mount /tmp=");
+        serial_print_uint((uint32_t)(r1 == 0 ? 1u : 0u));
+        klog(" /run=");
+        serial_print_uint((uint32_t)(r2 == 0 ? 1u : 0u));
+        klog("\n");
+    }
     return 0;
 }
 

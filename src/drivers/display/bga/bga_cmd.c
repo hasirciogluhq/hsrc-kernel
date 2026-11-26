@@ -1,6 +1,6 @@
 #include "bga_cmd.h"
 #include "bga.h"
-#include <drivers/display/gpu_cmd.h>
+#include <kernel/contracts/display_cmd.h>
 
 /*
  * BGA gpu_cmd stream — present only. No soft-GPU / CPU clear/draw/blit.

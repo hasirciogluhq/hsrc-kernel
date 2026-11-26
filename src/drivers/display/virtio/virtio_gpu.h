@@ -5,7 +5,7 @@
 #include <kernel/types.h>
 
 /*
- * App/Reed → display.kmod → VirtIO-GPU Driver (this)
+ * App/Reed → DisplayController (REED) → VirtIO-GPU Driver (this)
  *   → Renderer Backend: VirGL OR CPU rast
  *   → Present (ring TRANSFER/FLUSH)
  */

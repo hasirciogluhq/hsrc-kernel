@@ -6,7 +6,7 @@ function kmod_order()
         "ramdisk", "loop", "virtio_blk", "fat",
         "tmpfs", "devtmpfs", "procfs", "sysfs", "initrdfs",
         "exfat", "ext", "iso9660", "udf", "ntfs", "ahci", "nvme",
-        "display_bga", "display_virtio", "display", "virtio_net",
+        "display_bga", "display_virtio", "virtio_net",
     }
 end
 
@@ -20,6 +20,7 @@ function system_exec_names()
     return {
         "window-manager", "os-shell", "os-settings",
         "terminal", "files", "activity-monitor",
+        "rasterizer", "bundle-demo",
     }
 end
 

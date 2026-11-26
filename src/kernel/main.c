@@ -5,13 +5,14 @@
 #include <drivers/bus/pci.h>
 #include <drivers/console/serial.h>
 #include <drivers/console/vga.h>
-#include <drivers/display/display.h>
-#include <drivers/display/gpu.h>
 #include <drivers/driver.h>
 #include <kernel/boot_splash.h>
 #include <kernel/bootmem.h>
-#include <kernel/disp_api.h>
+#include <kernel/contracts/display.h>
+#include <kernel/contracts/display_kmd.h>
 #include <kernel/env.h>
+#include <kernel/kunit.h>
+#include <kernel/log.h>
 #include <kernel/epoll.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
@@ -41,6 +42,65 @@ static void klog_heap(const char *tag) {
   klog(" heap_free=");
   serial_print_uint((uint32_t)heap_free());
   klog("\n");
+}
+
+static int g_kunit_requested;
+
+static int starts_with(const char *s, const char *prefix)
+{
+  while (*prefix) {
+    if (*s++ != *prefix++)
+      return 0;
+  }
+  return 1;
+}
+
+/*
+ * loglevel=0..4 in /etc/environment (0=err 1=warn 2=info 3=dbg 4=trace).
+ * Read here because the root is only mounted once the fs modules are in.
+ */
+static void log_level_from_etc(void)
+{
+  char buf[512];
+  int fd;
+  long n;
+  char *p;
+
+  fd = vfs_open("/etc/environment", O_RDONLY);
+  if (fd < 0)
+    fd = vfs_open("/system/etc/environment", O_RDONLY);
+  if (fd < 0)
+    return;
+  n = vfs_read(fd, buf, sizeof(buf) - 1u);
+  vfs_close(fd);
+  if (n <= 0)
+    return;
+  buf[n] = 0;
+
+  p = buf;
+  while (*p) {
+    if (starts_with(p, "kunit=")) {
+      g_kunit_requested = (p[6] == '1');
+      if (g_kunit_requested)
+        kinfo("[boot] kunit requested\n");
+    }
+    if (starts_with(p, "loglevel=")) {
+      int v = 0;
+      const char *q = p + 9;
+      while (*q >= '0' && *q <= '9')
+        v = v * 10 + (*q++ - '0');
+      if (v < 0)
+        v = 0;
+      if (v > (int)KLOG_LEVEL_MAX)
+        v = (int)KLOG_LEVEL_MAX;
+      klog_set_level((klog_level_t)v);
+      kinfo("[boot] log level %s\n", klog_level_name(klog_level()));
+    }
+    while (*p && *p != '\n')
+      p++;
+    if (*p == '\n')
+      p++;
+  }
 }
 
 void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
@@ -106,8 +166,26 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
   klog("[boot] core init done\n");
 
   driver_framework_init();
-  gpu_framework_init();
-  display_framework_init();
+
+  /*
+   * DisplayController: the framebuffer the bootloader handed over becomes
+   * the first output sink. After the initrd modules load, the sink is
+   * promoted to a GPU provider if one is present with a connected screen.
+   */
+  if ((mbi->flags & MULTIBOOT_INFO_FRAMEBUFFER) &&
+      mbi->framebuffer_type == MULTIBOOT_FRAMEBUFFER_TYPE_RGB &&
+      mbi->framebuffer_addr && mbi->framebuffer_width &&
+      mbi->framebuffer_height) {
+    if (display_controller_boot_sink((const void *)(uintptr_t)mbi->framebuffer_addr,
+                                     mbi->framebuffer_width,
+                                     mbi->framebuffer_height,
+                                     mbi->framebuffer_pitch,
+                                     (uint32_t)mbi->framebuffer_bpp) < 0)
+      klog("[boot] boot sink rejected\n");
+  } else {
+    klog("[boot] no boot framebuffer sink\n");
+  }
+
   pci_init();
   drivers_register_internal();
   driver_attach("vga");
@@ -132,7 +210,11 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
   }
   klog("[boot] modules loaded\n");
   klog_heap("[boot]");
-  display_boot_log();
+  /* Post-boot sink handoff: boot FB → GPU connector/CRTC if one is live.
+   * Done before the dump so the log shows the sink that will be used. */
+  if (display_controller_sink_reselect() == 0)
+    klog("[boot] sink handoff done\n");
+  display_controller_boot_log();
 
   if (env_load_initrd() < 0)
     klog("[boot] env_load_initrd failed (using defaults)\n");
@@ -157,17 +239,21 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
 
   /* Kernel is standalone: no display/disp → continue without GUI, not halt. */
   if (gui_stack_ready()) {
-    klog("[boot] GUI stack ready (display+disp)\n");
+    klog("[boot] GUI stack ready (display + DisplayController)\n");
     boot_splash_show();
   } else {
     klog("[boot] GUI stack unavailable\n");
-    if (display_active() && !disp_api_get())
-      klog("[boot] hint: display ok but disp_api missing (display.kmod?)\n");
+    if (display_controller_gpu_active() && !display_controller_api_get())
+      klog("[boot] hint: GPU driver present but DisplayController callable "
+           "interface is missing\n");
     display_console_hold(0xFF1B2432u);
   }
 
   service_register_builtin_defaults();
 
+  log_level_from_etc();
+  if (g_kunit_requested)
+    (void)kunit_run_all();
   userspace_boot();
   service_bind_existing_processes();
   klog_heap("[boot]");

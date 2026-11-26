@@ -4,11 +4,9 @@
 #include <kernel/initrd.h>
 #include <kernel/initrd_store.h>
 #include <kernel/string.h>
-#include <kernel/disp_api.h>
+#include <kernel/contracts/display.h>
 #include <drivers/console/serial.h>
 #include <drivers/console/vga.h>
-#include <drivers/display/display.h>
-#include <drivers/display/gpu.h>
 
 #define USERSPACE_INIT_PATH "/init"
 
@@ -72,8 +70,11 @@ static int install_init_from_initrd(void)
 
 int gui_stack_ready(void)
 {
-    gpu_provider_ops_t *gpu = gpu_provider_active();
-    return (display_active() && disp_api_get() && gpu) ? 1 : 0;
+    /* GUI needs: a working display sink + the resource API. */
+    return (display_controller_sink(NULL) != DISPLAY_SINK_NONE &&
+            display_controller_api_get() != NULL)
+               ? 1
+               : 0;
 }
 
 void userspace_boot(void)

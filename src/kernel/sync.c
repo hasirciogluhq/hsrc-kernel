@@ -283,16 +283,17 @@ int kevent_create(void)
     uint32_t flags;
     int id = -1;
 
-    if (!cur)
-        return -ESRCH;
-
+    /*
+     * Kernel/boot context may create events too (drivers, deferred work):
+     * those are owned by pid 0 and are never reaped with a process.
+     */
     flags = spin_lock_irqsave(&g_sync_lock);
     for (int i = 0; i < KEVENT_MAX; i++) {
         if (!g_events[i].used) {
-            process_t *lead = process_leader(cur);
+            process_t *lead = cur ? process_leader(cur) : NULL;
             memset(&g_events[i], 0, sizeof(g_events[i]));
             g_events[i].used = 1;
-            g_events[i].owner = lead ? lead->pid : cur->pid;
+            g_events[i].owner = cur ? (lead ? lead->pid : cur->pid) : 0;
             id = i;
             break;
         }
@@ -307,9 +308,6 @@ int kevent_destroy(int id)
     kevent_t *ev;
     uint32_t flags;
 
-    if (!cur)
-        return -ESRCH;
-
     flags = spin_lock_irqsave(&g_sync_lock);
     ev = kevent_get(id);
     if (!ev) {
@@ -317,8 +315,9 @@ int kevent_destroy(int id)
         return -EBADF;
     }
     {
-        process_t *lead = process_leader(cur);
-        pid_t owner = lead ? lead->pid : cur->pid;
+        /* Kernel context (pid 0 owner) may destroy its own events. */
+        process_t *lead = cur ? process_leader(cur) : NULL;
+        pid_t owner = cur ? (lead ? lead->pid : cur->pid) : 0;
         if (ev->owner != owner) {
             spin_unlock_irqrestore(&g_sync_lock, flags);
             return -EPERM;

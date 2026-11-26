@@ -176,7 +176,7 @@ int drivers_load_all(void *ctx)
 
 void drivers_poll(void)
 {
-    /* Serialize POLL drivers (PS/2) with disp_api via klock_disp. */
+    /* Serialize POLL drivers (PS/2) with DisplayController via klock_disp. */
     klock_acquire(&klock_disp);
     for (size_t i = 0; i < DRIVER_MAX; i++) {
         if (!g_slots[i].used)

@@ -114,6 +114,8 @@
 #define SYS_QUERY_PROCESS        305  /* a1=h a2=&info a3=sizeof */
 #define SYS_QUERY_PROCESS_VM     306  /* a1=h a2=&regions a3=nbytes → count */
 #define SYS_SLEEP                307  /* a1=ms → suspend PROC_SUSPENDED (kernel converts to ticks) */
+#define SYS_THREAD_SETPRIO       308  /* a1=tid (0=self) a2=prio(0..15) → prio */
+#define SYS_THREAD_GETPRIO       309  /* a1=tid (0=self) → prio */
 
 /* epoll (Linux-like; private numbers — 254/255 taken by SPAWN/WAITPID). */
 #define SYS_EPOLL_CREATE1   292  /* a1=flags → epfd */

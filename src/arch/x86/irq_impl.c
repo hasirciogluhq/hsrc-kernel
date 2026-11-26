@@ -1,5 +1,8 @@
 #include <arch/x86/irq.h>
+#include <kernel/irq.h>
+#include <kernel/log.h>
 #include <arch/x86/idt.h>
+#include <kernel/contracts/display.h>
 #include <kernel/scheduler.h>
 #include <drivers/driver.h>
 #include <arch/x86/io.h>
@@ -141,6 +144,90 @@ uint32_t irq_timer_set_period_us(uint32_t us)
     return g_period_us;
 }
 
+/* ---- shared IRQ line registry ------------------------------------------ */
+
+static const irq_registration_t *g_handlers[IRQ_MAX_LINE][IRQ_MAX_HANDLERS];
+static irq_registration_t g_handler_pool[IRQ_MAX_LINE][IRQ_MAX_HANDLERS];
+static uint32_t g_handler_n[IRQ_MAX_LINE];
+
+void irq_mask(uint32_t irq)
+{
+    uint8_t mask;
+
+    if (irq >= IRQ_MAX_LINE)
+        return;
+    if (irq < 8u) {
+        mask = inb(PIC1_DATA);
+        outb(PIC1_DATA, (uint8_t)(mask | (1u << irq)));
+    } else {
+        mask = inb(PIC2_DATA);
+        outb(PIC2_DATA, (uint8_t)(mask | (1u << (irq - 8u))));
+    }
+}
+
+void irq_unmask(uint32_t irq)
+{
+    uint8_t mask;
+
+    if (irq >= IRQ_MAX_LINE)
+        return;
+    if (irq < 8u) {
+        mask = inb(PIC1_DATA);
+        outb(PIC1_DATA, (uint8_t)(mask & ~(1u << irq)));
+    } else {
+        mask = inb(PIC2_DATA);
+        outb(PIC2_DATA, (uint8_t)(mask & ~(1u << (irq - 8u))));
+        /* Cascade (2) must be open for any slave line. */
+        outb(PIC1_DATA, (uint8_t)(inb(PIC1_DATA) & ~0x04u));
+    }
+}
+
+int irq_request(uint32_t irq, irq_handler_t fn, void *ctx, const char *name)
+{
+    uint32_t slot;
+
+    if (irq >= IRQ_MAX_LINE || !fn)
+        return -1;
+    if (g_handler_n[irq] >= IRQ_MAX_HANDLERS)
+        return -1;
+    slot = g_handler_n[irq]++;
+    g_handler_pool[irq][slot].name = name;
+    g_handler_pool[irq][slot].fn = fn;
+    g_handler_pool[irq][slot].ctx = ctx;
+    g_handlers[irq][slot] = &g_handler_pool[irq][slot];
+    irq_unmask(irq);
+    kdbg("[irq] irq_request line=%u name=%s\n", irq,
+             name ? name : "?");
+    return (int)(irq * IRQ_MAX_HANDLERS + slot + 1u);
+}
+
+int irq_free(uint32_t irq, irq_handler_t fn)
+{
+    uint32_t i;
+
+    if (irq >= IRQ_MAX_LINE || !fn)
+        return -1;
+    for (i = 0; i < g_handler_n[irq]; i++) {
+        if (g_handler_pool[irq][i].fn != fn)
+            continue;
+        for (uint32_t k = i; k + 1u < g_handler_n[irq]; k++) {
+            g_handler_pool[irq][k] = g_handler_pool[irq][k + 1u];
+            g_handlers[irq][k] = &g_handler_pool[irq][k];
+        }
+        g_handler_n[irq]--;
+        g_handlers[irq][g_handler_n[irq]] = NULL;
+        if (g_handler_n[irq] == 0)
+            irq_mask(irq);
+        return 0;
+    }
+    return -1;
+}
+
+uint32_t irq_handler_count(uint32_t irq)
+{
+    return irq < IRQ_MAX_LINE ? g_handler_n[irq] : 0;
+}
+
 void irq_dispatch(uint32_t irq)
 {
     if (irq == IRQ_TIMER) {
@@ -149,16 +236,30 @@ void irq_dispatch(uint32_t irq)
         if (scheduler_current_is_idle() || !scheduler_has_runnable_apps())
             g_idle_ticks++;
         drivers_poll();
+        /* GPU drivers' IRQ bottom half: connector hotplug and vblank. The
+         * real work is deferred to a work item (throttled inside). */
+        display_controller_tick();
         /* EOI before preempt - schedule() may context-switch away. */
         timer_eoi();
         scheduler_on_timer();
         return;
     }
 
+    /* Shared handlers first, then EOI: a handler may clear the source. */
+    if (irq < IRQ_MAX_LINE) {
+        for (uint32_t i = 0; i < g_handler_n[irq]; i++) {
+            const irq_registration_t *h = g_handlers[irq][i];
+            if (h && h->fn)
+                h->fn(irq, h->ctx);
+        }
+    }
+
     if (irq < 8)
         outb(PIC1_CMD, 0x20);
-    else
+    else {
         outb(PIC2_CMD, 0x20);
+        outb(PIC1_CMD, 0x20);
+    }
 }
 
 void irq_ensure_timer_unmasked(void)

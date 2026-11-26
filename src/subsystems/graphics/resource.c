@@ -1,24 +1,30 @@
 #include <drivers/console/serial.h>
-#include <drivers/display/display.h>
-#include <drivers/display/gpu.h>
-#include <drivers/display/gpu_cmd.h>
-#include <drivers/driver.h>
-#include <kernel/disp_api.h>
+#include <kernel/types/display.h>
+#include <kernel/contracts/display_cmd.h>
+#include "internal.h"
+#include <kernel/contracts/display_kmd.h>
+#include <kernel/contracts/display.h>
+#include <kernel/log.h>
 #include <kernel/heap.h>
+#include <kernel/sync.h>
 #include <kernel/klock.h>
 #include <kernel/mm.h>
 #include <kernel/process.h>
 #include <kernel/string.h>
+#include <kernel/time.h>
 #include <kernel/types.h>
 #include <kernel/vmm.h>
 #include <user/disp.h>
 
 /*
- * display.kmod — Reed resource orchestrator + command translator.
+ * DisplayController — resource layer (part of the kernel builtin).
  *
- * Reed DISP_CMD_* → gpu_cmd_* (resolved views) → GpuProvider gpu_submit.
- * Renderer backend lives in the provider (virtio: VirGL or CPU rast).
- * display.kmod does not rasterize.
+ * Owns every GPU resource handle (buffers, textures, render targets,
+ * fences, cross-process tokens) and translates the graphics command stream
+ * (DISP_CMD_* + handles) into resolved gpu_cmd_* packets for the active
+ * GPU kernel driver. No pixel work happens here.
+ *
+ * DISP_CMD_* → gpu_cmd_* (resolved views) → KMD submit.
  */
 
 #define DISP_MAX_BUF 256
@@ -52,6 +58,9 @@ typedef struct disp_tex {
   uint32_t nbytes;
   uint8_t *data;
   int mapped;
+  /* Backing owned by somebody else (registered output framebuffer):
+   * the slot is only a read/scanout view, destroy must not kfree it. */
+  int external;
 } disp_tex_t;
 
 typedef struct disp_rt {
@@ -67,6 +76,7 @@ typedef struct disp_fence {
   uint16_t gen;
   uint32_t owner_pid;
   uint32_t state; /* DISP_FENCE_* */
+  int      event; /* kevent id: real blocking wait, -1 when none */
 } disp_fence_t;
 
 typedef struct disp_export_slot {
@@ -84,6 +94,28 @@ static disp_fence_t g_fences[DISP_MAX_FENCE];
 static disp_export_slot_t g_exports[DISP_MAX_EXPORT];
 static uint32_t g_export_seq = 1;
 
+/* GPU contexts: the 3D entry point (Vulkan device / queue family). */
+#define DISP_MAX_CONTEXT 32
+typedef struct disp_ctx_slot {
+  int used;
+  uint16_t gen;
+  uint32_t owner_pid;
+  uint32_t gpu_id;
+  uint32_t engine;
+  uint32_t drv_ctx;   /* driver-side context id */
+  uint32_t priority;
+} disp_ctx_t;
+static disp_ctx_t g_ctxs[DISP_MAX_CONTEXT];
+
+/* Surface bus: named handles for cross-process rendezvous (app/rasterizer/WM). */
+#define DISP_MAX_PUBLISH 16
+typedef struct disp_publish_slot {
+  int used;
+  uint32_t token;
+  uint32_t owner_pid;
+  char name[DISP_SURFACE_NAME_MAX];
+} disp_publish_slot_t;
+static disp_publish_slot_t g_publishes[DISP_MAX_PUBLISH];
 static uint32_t pack_handle(uint16_t idx, uint16_t gen) {
   return ((uint32_t)gen << 16) | (uint32_t)idx;
 }
@@ -198,17 +230,31 @@ static disp_fence_t *fence_lookup(uint32_t handle, uint32_t pid) {
   return f;
 }
 
+static int buf_data_refs(const void *data) {
+  int n = 0;
+  if (!data)
+    return 0;
+  for (int i = 0; i < DISP_MAX_BUF; i++) {
+    if (g_bufs[i].used && g_bufs[i].data == data)
+      n++;
+  }
+  return n;
+}
+
 static void buf_free_slot(disp_buf_t *b) {
+  void *data;
   if (!b || !b->used)
     return;
-  if (b->data)
-    kfree(b->data);
+  data = b->data;
   b->data = NULL;
   b->used = 0;
   b->mapped = 0;
   b->gen++;
   if (b->gen == 0)
     b->gen = 1;
+  /* Aliased backings (bundle binds / imports) stay alive for their owners. */
+  if (data && buf_data_refs(data) == 0)
+    kfree(data);
 }
 
 static int tex_data_refs(const void *data) {
@@ -224,17 +270,21 @@ static int tex_data_refs(const void *data) {
 
 static void tex_free_slot(disp_tex_t *t) {
   void *data;
+  int external;
   if (!t || !t->used)
     return;
   data = t->data;
+  external = t->external;
   t->data = NULL;
   t->used = 0;
   t->mapped = 0;
+  t->external = 0;
   t->gen++;
   if (t->gen == 0)
     t->gen = 1;
-  /* Shared import aliases: free backing only when last reference drops. */
-  if (data && tex_data_refs(data) == 0)
+  /* Shared import aliases: free backing only when last reference drops.
+   * External backing (output framebuffer) is never freed here. */
+  if (data && !external && tex_data_refs(data) == 0)
     kfree(data);
 }
 
@@ -252,6 +302,10 @@ static void rt_free_slot(disp_rt_t *r) {
 static void fence_free_slot(disp_fence_t *f) {
   if (!f || !f->used)
     return;
+  if (f->event >= 0) {
+    (void)kevent_destroy(f->event);
+    f->event = -1;
+  }
   f->used = 0;
   f->state = DISP_FENCE_CONSUMED;
   f->gen++;
@@ -260,29 +314,19 @@ static void fence_free_slot(disp_fence_t *f) {
 }
 
 static long op_info(disp_info *out) {
-  gpu_provider_ops_t *gpu = gpu_provider_active();
-  display_mode_t mode;
-
   if (!out)
     return -1;
   memset(out, 0, sizeof(*out));
-  if (!gpu || gpu->get_mode(gpu, &mode) < 0) {
-    /* Fall back to legacy display_ops if GpuProvider not yet up. */
-    display_ops_t *d = display_active();
-    if (!d || d->get_mode(&mode) < 0)
-      return -1;
-    out->caps = GPU_CAP_SCANOUT;
-    out->hw_accel_available = 0;
-  } else {
-    out->caps = gpu->caps;
-    out->hw_accel_available = gpu->gpu_submit ? 1u : 0u;
+  {
+    long rc = display_controller_op_info(out);
+    static uint32_t seen;
+    if (rc == 0 && seen < 2u) {
+      seen++;
+      kdbg("[DisplayController] info %ux%u caps=0x%x\n", out->width,
+               out->height, out->caps);
+    }
+    return rc;
   }
-  out->width = mode.width;
-  out->height = mode.height;
-  out->bpp = mode.bpp;
-  out->max_texture_size = DISP_MAX_TEX_DIM;
-  out->max_draw_calls_per_frame = DISP_MAX_DRAW_PER_FRAME;
-  return 0;
 }
 
 static long op_buffer_create(disp_buffer_create *a, uint32_t pid) {
@@ -552,6 +596,7 @@ static long op_fence_create(disp_fence_create *a, uint32_t pid) {
   f->used = 1;
   f->owner_pid = pid;
   f->state = DISP_FENCE_UNSIGNALED;
+  f->event = kevent_create(); /* real blocking wait, signaled on completion */
   a->handle = pack_handle((uint16_t)free_i, f->gen);
   return 0;
 }
@@ -577,11 +622,15 @@ static long op_fence_signal(disp_handle_arg *a, uint32_t pid) {
   if (f->state != DISP_FENCE_UNSIGNALED)
     return -1; /* double-signal */
   f->state = DISP_FENCE_SIGNALED;
+  if (f->event >= 0)
+    (void)kevent_signal(f->event);
   return 0;
 }
 
 static long op_fence_wait(disp_fence_wait *a, uint32_t pid) {
   disp_fence_t *f;
+  long rc;
+
   if (!a)
     return -1;
   f = fence_lookup(a->handle, pid);
@@ -591,9 +640,15 @@ static long op_fence_wait(disp_fence_wait *a, uint32_t pid) {
     return -1; /* double-wait */
   if (f->state == DISP_FENCE_UNSIGNALED) {
     if (a->timeout_ticks == 0)
-      return -1; /* would block */
-    /* Software path: signal is CPU-side; unsignaled forever = fail. */
-    return -1;
+      return -1; /* would block: caller asked for try-only */
+    if (f->event < 0)
+      return -1;
+    /* Real block: the process sleeps until the GPU driver signals. */
+    rc = kevent_wait(f->event, a->timeout_ticks);
+    if (rc < 0)
+      return -1;
+    if (f->state == DISP_FENCE_UNSIGNALED)
+      return -1;
   }
   f->state = DISP_FENCE_CONSUMED;
   return 0;
@@ -609,7 +664,7 @@ static const uint32_t *scanout_pixels(uint32_t handle, uint32_t pid,
   b = buf_lookup(handle, pid);
   if (b && b->kind == DISP_BUF_COLOR && b->data) {
     /* COLOR buffers for scanout require implicit screen-sized layout;
-     * Reed passes texture/RT handles preferred. */
+     * Clients pass texture/RT handles preferred. */
     return NULL;
   }
 
@@ -632,16 +687,16 @@ static const uint32_t *scanout_pixels(uint32_t handle, uint32_t pid,
     }
   }
 
-  /* COLOR buffer: size must be width*height*4 matching screen or explicit. */
+  /* COLOR buffer: must match the active sink geometry (implicit layout). */
   if (b && b->kind == DISP_BUF_COLOR && b->data) {
-    display_mode_t mode;
-    gpu_provider_ops_t *gpu = gpu_provider_active();
-    if (gpu && gpu->get_mode(gpu, &mode) == 0) {
-      uint32_t need = mode.width * mode.height * 4u;
+    display_sink_info_t sink;
+    if (display_controller_sink(&sink) != DISPLAY_SINK_NONE && sink.width &&
+        sink.height) {
+      uint32_t need = sink.width * sink.height * 4u;
       if (b->size >= need) {
-        *out_w = mode.width;
-        *out_h = mode.height;
-        *out_stride_px = mode.width;
+        *out_w = sink.width;
+        *out_h = sink.height;
+        *out_stride_px = sink.width;
         return (const uint32_t *)b->data;
       }
     }
@@ -649,52 +704,95 @@ static const uint32_t *scanout_pixels(uint32_t handle, uint32_t pid,
   return NULL;
 }
 
+void display_resource_init(void) {
+  memset(g_bufs, 0, sizeof(g_bufs));
+  memset(g_texs, 0, sizeof(g_texs));
+  memset(g_rts, 0, sizeof(g_rts));
+  for (int i = 0; i < DISP_MAX_FENCE; i++) {
+    memset(&g_fences[i], 0, sizeof(g_fences[i]));
+    g_fences[i].event = -1;
+  }
+  memset(g_exports, 0, sizeof(g_exports));
+  memset(g_publishes, 0, sizeof(g_publishes));
+  memset(g_ctxs, 0, sizeof(g_ctxs));
+  g_export_seq = 1;
+}
+
+/* ---- resource access for the core / kms -------------------------------- */
+
+const uint32_t *display_resource_pixels(uint32_t handle, uint32_t pid,
+                                        uint32_t *w, uint32_t *h,
+                                        uint32_t *stride_px) {
+  return scanout_pixels(handle, pid, w, h, stride_px);
+}
+
+int display_resource_alias(uint32_t pid, void *mem, uint32_t width,
+                           uint32_t height, uint32_t stride_bytes,
+                           uint32_t *handle_out) {
+  disp_tex_t *t;
+  int free_i = -1;
+
+  if (!mem || !width || !height || !handle_out)
+    return -1;
+  if (pid_count_texs(pid) >= DISP_MAX_TEX)
+    return -1;
+  for (int i = 0; i < DISP_MAX_TEX; i++) {
+    if (!g_texs[i].used) {
+      free_i = i;
+      break;
+    }
+  }
+  if (free_i < 0)
+    return -1;
+
+  t = &g_texs[free_i];
+  if (t->gen == 0)
+    t->gen = 1;
+  t->used = 1;
+  t->owner_pid = pid;
+  t->format = DISP_FMT_RGBA8;
+  t->width = width;
+  t->height = height;
+  t->levels = 1;
+  t->stride = stride_bytes ? stride_bytes : width * 4u;
+  t->nbytes = t->stride * height;
+  t->data = (uint8_t *)mem;
+  t->mapped = 0;
+  t->external = 1; /* backing belongs to the display engine, never freed here */
+  *handle_out = pack_handle((uint16_t)free_i, t->gen);
+  return 0;
+}
+
 static long op_scanout(disp_scanout *a, uint32_t pid) {
-  gpu_provider_ops_t *gpu;
-  display_ops_t *disp;
   const uint32_t *src;
   uint32_t sw, sh, stride;
+  static uint32_t seen;
+  static uint32_t failed;
+  long rc;
 
   if (!a)
     return -1;
   src = scanout_pixels(a->handle, pid, &sw, &sh, &stride);
-  if (!src)
+  if (!src) {
+    if (failed < 2u) {
+      failed++;
+      kerr("[DisplayController] scanout: no pixels handle=0x%x\n",
+               a->handle);
+    }
     return -1;
-
-  gpu = gpu_provider_active();
-  if (gpu && gpu->gpu_submit) {
-    /* Prefer ring path: ready buffer → GPU_CMD_PRESENT → device. */
-    gpu_cmd_present_t p;
-    memset(&p, 0, sizeof(p));
-    p.hdr.op = GPU_CMD_PRESENT;
-    p.hdr.size = (uint16_t)sizeof(p);
-    p.color.data = (void *)src;
-    p.color.width = sw;
-    p.color.height = sh;
-    p.color.stride = stride * 4u;
-    p.color.format = DISP_FMT_RGBA8;
-    p.x = a->x;
-    p.y = a->y;
-    p.w = a->w;
-    p.h = a->h;
-    return gpu->gpu_submit(gpu, &p, sizeof(p));
   }
-  if (gpu) {
-    if (a->w == 0 || a->h == 0)
-      return gpu->present(gpu, src, stride);
-    if (gpu->present_rect)
-      return gpu->present_rect(gpu, src, stride, a->x, a->y, a->w, a->h);
-    return gpu->present(gpu, src, stride);
+  rc = display_controller_present(src, sw, sh, stride, a->x, a->y, a->w, a->h);
+  if (seen < 2u || (rc < 0 && failed < 2u)) {
+    if (rc < 0)
+      failed++;
+    else
+      seen++;
+    if (rc < 0)
+    kerr("[DisplayController] scanout %ux%u failed\n", sw, sh);
+  else
+    kdbg("[DisplayController] scanout %ux%u ok\n", sw, sh);
   }
-
-  disp = display_active();
-  if (!disp)
-    return -1;
-  if (a->w == 0 || a->h == 0)
-    return disp->present(src, stride);
-  if (disp->present_rect)
-    return disp->present_rect(src, stride, a->x, a->y, a->w, a->h);
-  return disp->present(src, stride);
+  return rc;
 }
 
 static long op_export(disp_export *a, uint32_t pid) {
@@ -826,6 +924,8 @@ static long op_stats(disp_stats *a, uint32_t pid) {
   return 0;
 }
 
+/* Connector / mode / commit / fb-open: all delegated to kms.c and bo.c. */
+
 /* Scratch for DISP_CMD_* → gpu_cmd_* under klock_disp (single-threaded). */
 static uint8_t g_gpu_cmd_scratch[GPU_CMD_MAX_BYTES];
 
@@ -873,11 +973,12 @@ static int emit_gpu(uint8_t *dst, uint32_t *off, uint32_t cap, const void *pkt,
 }
 
 /*
- * Translate Reed DISP_CMD_* (handles) → gpu_cmd_* (ready buffers).
+ * Translate DISP_CMD_* (handles) → gpu_cmd_* (ready buffers).
  * No pixel work — only resolve + repack for the provider.
  */
-static long reed_to_gpu_cmds(const void *cmds, uint32_t size, uint32_t pid,
-                             void *out, uint32_t out_cap, uint32_t *out_size) {
+static long translate_cmds(const void *cmds, uint32_t size, uint32_t pid,
+                                void *out, uint32_t out_cap,
+                                uint32_t *out_size) {
   const uint8_t *p = (const uint8_t *)cmds;
   const uint8_t *end;
   uint32_t off = 0;
@@ -1100,25 +1201,31 @@ static long reed_to_gpu_cmds(const void *cmds, uint32_t size, uint32_t pid,
 }
 
 static long op_submit(disp_submit *a, uint32_t pid) {
-  gpu_provider_ops_t *gpu;
   uint32_t gpu_size = 0;
-  long rc;
+  uint32_t drv_fence = 0;
+  int rc;
 
-  if (!a || !a->cmds || a->size == 0 || a->size > DISP_MAX_SUBMIT_BYTES)
+  if (!a || !a->cmds || a->size == 0 || a->size > DISP_MAX_SUBMIT_BYTES) {
+    kdbg("submit: bad args pid=%u size=%u\n", pid, a ? a->size : 0);
     return -1;
+  }
+  if (!display_controller_gpu_active() ||
+      !display_controller_gpu_active()->submit) {
+    kdbg("submit: no gpu driver with submit pid=%u\n", pid);
+    return -1;
+  }
 
-  gpu = gpu_provider_active();
-  if (!gpu || !gpu->gpu_submit)
+  if (translate_cmds(a->cmds, a->size, pid, g_gpu_cmd_scratch,
+                          sizeof(g_gpu_cmd_scratch), &gpu_size) < 0) {
+    kerr("submit: translate failed pid=%u bytes=%u\n", pid, a->size);
     return -1;
-
-  if (reed_to_gpu_cmds(a->cmds, a->size, pid, g_gpu_cmd_scratch,
-                       sizeof(g_gpu_cmd_scratch), &gpu_size) < 0)
-    return -1;
-  if (gpu_size == 0)
+  }
+  if (gpu_size == 0) {
+    ktrace("submit: empty gpu stream pid=%u\n", pid);
     return 0;
+  }
 
-  /* Always forward to provider — renderer backend is inside virtio/BGA. */
-  rc = gpu->gpu_submit(gpu, g_gpu_cmd_scratch, gpu_size);
+  rc = display_gpu_submit(g_gpu_cmd_scratch, gpu_size, &drv_fence);
   if (rc < 0)
     return rc;
   if (a->fence) {
@@ -1129,7 +1236,488 @@ static long op_submit(disp_submit *a, uint32_t pid) {
   return 0;
 }
 
-static long disp_call(uint32_t op, void *arg, uint32_t owner_pid) {
+static long op_publish(disp_publish *a, uint32_t pid) {
+  int free_i = -1;
+
+  if (!a || !a->handle || !a->name[0])
+    return -1;
+
+  /* Export the handle first: the token is what crosses the process boundary. */
+  {
+    disp_export tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.handle = a->handle;
+    if (op_export(&tmp, pid) < 0)
+      return -1;
+    a->token = tmp.token;
+  }
+
+  for (int i = 0; i < DISP_MAX_PUBLISH; i++) {
+    if (g_publishes[i].used && strcmp(g_publishes[i].name, a->name) == 0 &&
+        g_publishes[i].owner_pid == pid) {
+      g_publishes[i].token = a->token;
+      return 0;
+    }
+    if (!g_publishes[i].used && free_i < 0)
+      free_i = i;
+  }
+  if (free_i < 0)
+    return -1;
+  g_publishes[free_i].used = 1;
+  g_publishes[free_i].token = a->token;
+  g_publishes[free_i].owner_pid = pid;
+  strncpy(g_publishes[free_i].name, a->name, DISP_SURFACE_NAME_MAX - 1);
+  g_publishes[free_i].name[DISP_SURFACE_NAME_MAX - 1] = '\0';
+  return 0;
+}
+
+static long op_lookup(disp_lookup *a) {
+  if (!a)
+    return -1;
+  a->token = 0;
+  for (int i = 0; i < DISP_MAX_PUBLISH; i++) {
+    if (g_publishes[i].used && strcmp(g_publishes[i].name, a->name) == 0) {
+      a->token = g_publishes[i].token;
+      return 0;
+    }
+  }
+  return 0; /* 0 = not published yet; caller retries */
+}
+
+static disp_ctx_t *ctx_lookup(uint32_t handle, uint32_t pid) {
+  uint16_t idx = handle_idx(handle);
+  uint16_t gen = handle_gen(handle);
+  disp_ctx_t *c;
+
+  if (idx >= DISP_MAX_CONTEXT || gen == 0)
+    return NULL;
+  c = &g_ctxs[idx];
+  if (!c->used || c->gen != gen || c->owner_pid != pid)
+    return NULL;
+  return c;
+}
+
+static long op_context(disp_context *a, uint32_t pid) {
+  gpu_driver_ops_t *drv = display_controller_gpu_active();
+
+  if (!a)
+    return -1;
+  if (a->op == DISP_CONTEXT_CREATE) {
+    gpu_context_desc_t desc;
+    disp_ctx_t *c = NULL;
+    uint32_t drv_ctx = 0;
+    int free_i = -1;
+
+    if (a->priority > DISP_CONTEXT_MAX_PRIO)
+      a->priority = DISP_CONTEXT_MAX_PRIO;
+    for (int i = 0; i < DISP_MAX_CONTEXT; i++) {
+      if (!g_ctxs[i].used) {
+        free_i = i;
+        break;
+      }
+    }
+    if (free_i < 0)
+      return -1;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.engine = a->engine;
+    desc.priority = a->priority;
+    strncpy(desc.name, "client", sizeof(desc.name) - 1);
+    /* A driver without 3D engines still gets an implicit context id 0. */
+    if (drv && drv->create_context &&
+        drv->create_context(drv, &desc, &drv_ctx) < 0)
+      return -1;
+
+    c = &g_ctxs[free_i];
+    if (c->gen == 0)
+      c->gen = 1;
+    c->used = 1;
+    c->owner_pid = pid;
+    c->gpu_id = drv ? drv->gpu_id : 0;
+    c->engine = a->engine;
+    c->drv_ctx = drv_ctx;
+    c->priority = a->priority;
+    a->id = pack_handle((uint16_t)free_i, c->gen);
+    return 0;
+  }
+
+  if (a->op == DISP_CONTEXT_DESTROY) {
+    disp_ctx_t *c = ctx_lookup(a->id, pid);
+    if (!c)
+      return -1;
+    if (drv && drv->destroy_context && c->drv_ctx)
+      (void)drv->destroy_context(drv, c->drv_ctx);
+    c->used = 0;
+    c->gen++;
+    if (c->gen == 0)
+      c->gen = 1;
+    return 0;
+  }
+  return -1;
+}
+
+/*
+ * Queue submit — the 3D path. Wait fence first (real blocking wait), then
+ * hand the translated command stream to the driver on the context.
+ */
+static long op_queue_submit(disp_queue_submit *a, uint32_t pid) {
+  disp_ctx_t *ctx;
+  uint32_t gpu_size = 0;
+  uint32_t drv_fence = 0;
+  int rc;
+
+  if (!a || !a->cmds || a->size == 0 || a->size > DISP_MAX_SUBMIT_BYTES)
+    return -1;
+  ctx = ctx_lookup(a->ctx_id, pid);
+  if (!ctx)
+    return -1;
+
+  if (a->wait_fence) {
+    disp_fence_wait w;
+    memset(&w, 0, sizeof(w));
+    w.handle = a->wait_fence;
+    w.timeout_ticks = -1;
+    if (op_fence_wait(&w, pid) < 0)
+      return -1;
+  }
+
+  if (translate_cmds(a->cmds, a->size, pid, g_gpu_cmd_scratch,
+                     sizeof(g_gpu_cmd_scratch), &gpu_size) < 0)
+    return -1;
+  if (gpu_size == 0)
+    return 0;
+
+  rc = display_gpu_submit_ctx(ctx->gpu_id, ctx->drv_ctx, g_gpu_cmd_scratch,
+                              gpu_size, &drv_fence);
+  if (rc < 0)
+    return rc;
+  if (a->signal_fence) {
+    disp_handle_arg f;
+    f.handle = a->signal_fence;
+    (void)op_fence_signal(&f, pid);
+  }
+  return 0;
+}
+
+/* ---- render bundles ----------------------------------------------------
+ *
+ * A bundle is the transportable form of the command IR: a resource table of
+ * exported tokens + commands that reference slots. The kernel resolves tokens
+ * into caller-owned aliases so the same stream can run on the GPU path here
+ * and be read by another process (the CPU rasterizer) through BIND.
+ */
+
+typedef struct bundle_slots {
+  uint32_t handle[DISP_MAX_BUNDLE_SLOTS];
+  uint32_t used;
+} bundle_slots_t;
+
+static int alias_texture(const disp_tex_t *src, uint32_t pid, uint32_t *out) {
+  disp_tex_t *t;
+  int free_i = -1;
+
+  if (!src || !src->data || pid_count_texs(pid) >= DISP_MAX_TEX)
+    return -1;
+  for (int i = 0; i < DISP_MAX_TEX; i++) {
+    if (!g_texs[i].used) {
+      free_i = i;
+      break;
+    }
+  }
+  if (free_i < 0)
+    return -1;
+  t = &g_texs[free_i];
+  *t = *src;
+  t->owner_pid = pid;
+  t->mapped = 0;
+  t->external = 0; /* refcounted: freeing waits for the last alias */
+  if (t->gen == 0)
+    t->gen = 1;
+  *out = pack_handle((uint16_t)free_i, t->gen);
+  return 0;
+}
+
+static int alias_buffer(const disp_buf_t *src, uint32_t pid, uint32_t *out) {
+  disp_buf_t *b;
+  int free_i = -1;
+
+  if (!src || !src->data)
+    return -1;
+  for (int i = 0; i < DISP_MAX_BUF; i++) {
+    if (!g_bufs[i].used) {
+      free_i = i;
+      break;
+    }
+  }
+  if (free_i < 0)
+    return -1;
+  b = &g_bufs[free_i];
+  *b = *src;
+  b->owner_pid = pid;
+  b->mapped = 0;
+  if (b->gen == 0)
+    b->gen = 1;
+  *out = pack_handle((uint16_t)free_i, b->gen);
+  return 0;
+}
+
+static int alias_rt(const disp_rt_t *src, uint32_t pid, uint32_t *out) {
+  disp_rt_t *r;
+  disp_tex_t *ctex;
+  uint32_t color_alias = 0;
+  int free_i = -1;
+
+  if (!src || !src->color_tex)
+    return -1;
+  ctex = tex_lookup(src->color_tex, src->owner_pid);
+  if (!ctex)
+    return -1;
+  if (alias_texture(ctex, pid, &color_alias) < 0)
+    return -1;
+  for (int i = 0; i < DISP_MAX_RT; i++) {
+    if (!g_rts[i].used) {
+      free_i = i;
+      break;
+    }
+  }
+  if (free_i < 0) {
+    disp_tex_t *t = tex_lookup(color_alias, pid);
+    if (t)
+      tex_free_slot(t);
+    return -1;
+  }
+  r = &g_rts[free_i];
+  r->used = 1;
+  if (r->gen == 0)
+    r->gen = 1;
+  r->owner_pid = pid;
+  r->color_tex = color_alias;
+  r->depth_tex = 0; /* depth alias is not needed for the 2D/CPU path */
+  *out = pack_handle((uint16_t)free_i, r->gen);
+  return 0;
+}
+
+/* Resolve an export token into a caller-local handle without consuming it. */
+static int alias_token(uint32_t token, uint32_t pid, uint32_t *out) {
+  disp_export_slot_t *ex = NULL;
+  disp_buf_t *b;
+  disp_tex_t *t;
+  disp_rt_t *r;
+
+  for (int i = 0; i < DISP_MAX_EXPORT; i++) {
+    if (g_exports[i].used && g_exports[i].token == token) {
+      ex = &g_exports[i];
+      break;
+    }
+  }
+  if (!ex || !out)
+    return -1;
+
+  if (ex->kind == 1) {
+    b = buf_lookup(ex->handle, ex->owner_pid);
+    return b ? alias_buffer(b, pid, out) : -1;
+  }
+  if (ex->kind == 2) {
+    t = tex_lookup(ex->handle, ex->owner_pid);
+    return t ? alias_texture(t, pid, out) : -1;
+  }
+  if (ex->kind == 3) {
+    r = rt_lookup(ex->handle, ex->owner_pid);
+    return r ? alias_rt(r, pid, out) : -1;
+  }
+  return -1;
+}
+
+static long op_rt_info(disp_rt_info *a, uint32_t pid) {
+  disp_rt_t *r;
+
+  if (!a)
+    return -1;
+  r = rt_lookup(a->handle, pid);
+  if (!r)
+    return -1;
+  a->color_tex = r->color_tex;
+  a->depth_tex = r->depth_tex;
+  return 0;
+}
+
+long display_controller_op_bundle_bind(disp_bundle_bind *a, uint32_t pid) {
+  if (!a || !a->token)
+    return -1;
+  return alias_token(a->token, pid, &a->handle);
+}
+
+/* Rewrite slot references in the kernel copy into resolved handles. */
+static int bundle_patch(uint8_t *cmds, uint32_t len, const bundle_slots_t *slots) {
+  uint8_t *p = cmds;
+  uint8_t *end = cmds + len;
+
+  while (p + sizeof(disp_cmd_hdr) <= end) {
+    disp_cmd_hdr *h = (disp_cmd_hdr *)p;
+    uint32_t psz = h->size;
+
+    if (psz < sizeof(disp_cmd_hdr) || (psz & 3u) || p + psz > end)
+      return -1;
+
+    switch (h->op) {
+    case DISP_CMD_BIND_VB:
+    case DISP_CMD_BIND_IB:
+    case DISP_CMD_BIND_RT: {
+      disp_cmd_bind_handle *c = (disp_cmd_bind_handle *)p;
+      if (psz < sizeof(*c) || c->handle >= slots->used || !slots->handle[c->handle])
+        return -1;
+      c->handle = slots->handle[c->handle];
+      break;
+    }
+    case DISP_CMD_BIND_TEX: {
+      disp_cmd_bind_tex *c = (disp_cmd_bind_tex *)p;
+      if (psz < sizeof(*c) || c->handle >= slots->used || !slots->handle[c->handle])
+        return -1;
+      c->handle = slots->handle[c->handle];
+      break;
+    }
+    case DISP_CMD_BLIT: {
+      disp_cmd_blit *c = (disp_cmd_blit *)p;
+      if (psz < sizeof(*c) || c->src_tex >= slots->used ||
+          c->dst_rt >= slots->used || !slots->handle[c->src_tex] ||
+          !slots->handle[c->dst_rt])
+        return -1;
+      c->src_tex = slots->handle[c->src_tex];
+      c->dst_rt = slots->handle[c->dst_rt];
+      break;
+    }
+    default:
+      break; /* no resource references */
+    }
+    p += psz;
+  }
+  return 0;
+}
+
+static void bundle_release(bundle_slots_t *slots, uint32_t pid) {
+  for (uint32_t i = 0; i < slots->used && i < DISP_MAX_BUNDLE_SLOTS; i++) {
+    uint32_t h = slots->handle[i];
+    disp_buf_t *b;
+    disp_tex_t *t;
+    disp_rt_t *r;
+
+    if (!h)
+      continue;
+    b = buf_lookup(h, pid);
+    if (b) {
+      buf_free_slot(b);
+      slots->handle[i] = 0;
+      continue;
+    }
+    t = tex_lookup(h, pid);
+    if (t) {
+      tex_free_slot(t);
+      slots->handle[i] = 0;
+      continue;
+    }
+    r = rt_lookup(h, pid);
+    if (r) {
+      uint32_t color = r->color_tex;
+      rt_free_slot(r);
+      t = tex_lookup(color, pid);
+      if (t)
+        tex_free_slot(t);
+      slots->handle[i] = 0;
+    }
+  }
+}
+
+/* DISP_OP_BUNDLE — GPU path: resolve, patch, translate, submit. */
+static long op_bundle_submit(disp_bundle_submit *a, uint32_t pid) {
+  const uint8_t *buf;
+  const disp_bundle_header *hdr;
+  const disp_bundle_res *res;
+  uint8_t *cmds;
+  uint32_t cmd_off, expect, gpu_size = 0, drv_fence = 0;
+  bundle_slots_t slots;
+  long rc = -1;
+
+  if (!a || !a->bundle || a->size < sizeof(disp_bundle_header)) {
+    kdbg("bundle: bad args\n");
+    return -1;
+  }
+  buf = (const uint8_t *)a->bundle;
+  hdr = (const disp_bundle_header *)buf;
+  if (hdr->magic != DISP_BUNDLE_MAGIC || hdr->version != DISP_BUNDLE_VERSION) {
+    kerr("bundle: bad header magic=0x%x version=%u\n", hdr->magic,
+         hdr->version);
+    return -1;
+  }
+  if (hdr->res_count > DISP_MAX_BUNDLE_SLOTS || hdr->cmd_len == 0)
+    return -1;
+  cmd_off = sizeof(*hdr) + hdr->res_count * (uint32_t)sizeof(disp_bundle_res);
+  expect = cmd_off + hdr->cmd_len;
+  if (expect > a->size)
+    return -1;
+
+  if (!display_controller_gpu_active() ||
+      !display_controller_gpu_active()->submit) {
+    kdbg("bundle: no gpu driver with submit\n");
+    return -1;
+  }
+
+  memset(&slots, 0, sizeof(slots));
+  slots.used = hdr->res_count;
+  res = (const disp_bundle_res *)(buf + sizeof(*hdr));
+  for (uint32_t i = 0; i < hdr->res_count; i++) {
+    if (res[i].slot >= DISP_MAX_BUNDLE_SLOTS)
+      goto out;
+    if (alias_token(res[i].token, pid, &slots.handle[res[i].slot]) < 0)
+      goto out;
+  }
+
+  /* The command stream lives in the kernel copy: patch it in place. */
+  cmds = (uint8_t *)(uintptr_t)(buf + cmd_off);
+  if (bundle_patch(cmds, hdr->cmd_len, &slots) < 0)
+    goto out;
+
+  if (a->wait_fence) {
+    disp_fence_wait w;
+    memset(&w, 0, sizeof(w));
+    w.handle = a->wait_fence;
+    w.timeout_ticks = -1;
+    if (op_fence_wait(&w, pid) < 0)
+      goto out;
+  }
+
+  if (translate_cmds(cmds, hdr->cmd_len, pid, g_gpu_cmd_scratch,
+                     sizeof(g_gpu_cmd_scratch), &gpu_size) < 0)
+    goto out;
+  if (gpu_size == 0) {
+    rc = 0;
+    goto out;
+  }
+  rc = display_gpu_submit(g_gpu_cmd_scratch, gpu_size, &drv_fence);
+  if (rc == 0 && a->signal_fence) {
+    disp_handle_arg f;
+    f.handle = a->signal_fence;
+    (void)op_fence_signal(&f, pid);
+  }
+
+out:
+  bundle_release(&slots, pid);
+  return rc;
+}
+
+/* One line per op the first time a client reaches it: a boot tracer that
+ * answers "which call did the compositor stop at?" without a debugger. */
+static void op_trace(uint32_t op, uint32_t pid) {
+  static uint32_t traced;
+
+  if (pid < 6u) /* boot/kernel callers are already known */
+    return;
+  if (traced++ > 40u)
+    return;
+  kdbg("[DisplayController] op=%u pid=%u\n", op, pid);
+}
+
+long display_controller_call(uint32_t op, void *arg, uint32_t owner_pid) {
+  op_trace(op, owner_pid);
   switch (op) {
   case DISP_OP_INFO:
     return op_info((disp_info *)arg);
@@ -1173,12 +1761,39 @@ static long disp_call(uint32_t op, void *arg, uint32_t owner_pid) {
     return op_stats((disp_stats *)arg, owner_pid);
   case DISP_OP_SUBMIT:
     return op_submit((disp_submit *)arg, owner_pid);
+  case DISP_OP_CONNECTOR:
+    return display_controller_op_connector((disp_connector_query *)arg);
+  case DISP_OP_MODES:
+    return display_controller_op_modes((disp_mode_query *)arg);
+  case DISP_OP_COMMIT:
+    return display_controller_op_commit((disp_commit *)arg, owner_pid);
+  case DISP_OP_FB_OPEN:
+    return display_controller_op_fb_open((disp_fb_open *)arg, owner_pid);
+  case DISP_OP_PUBLISH:
+    return op_publish((disp_publish *)arg, owner_pid);
+  case DISP_OP_LOOKUP:
+    return op_lookup((disp_lookup *)arg);
+  case DISP_OP_CONTEXT:
+    return op_context((disp_context *)arg, owner_pid);
+  case DISP_OP_QUEUE:
+    return op_queue_submit((disp_queue_submit *)arg, owner_pid);
+  case DISP_OP_BUNDLE:
+    return op_bundle_submit((disp_bundle_submit *)arg, owner_pid);
+  case DISP_OP_BUNDLE_BIND:
+    return display_controller_op_bundle_bind((disp_bundle_bind *)arg,
+                                             owner_pid);
+  case DISP_OP_RT_INFO:
+    return op_rt_info((disp_rt_info *)arg, owner_pid);
   default:
     return -1;
   }
 }
 
-static void disp_cleanup_pid(uint32_t pid) {
+void display_controller_cleanup_pid(uint32_t pid) {
+  for (int i = 0; i < DISP_MAX_PUBLISH; i++) {
+    if (g_publishes[i].used && g_publishes[i].owner_pid == pid)
+      g_publishes[i].used = 0;
+  }
   for (int i = 0; i < DISP_MAX_EXPORT; i++) {
     if (g_exports[i].used && g_exports[i].owner_pid == pid)
       g_exports[i].used = 0;
@@ -1201,45 +1816,3 @@ static void disp_cleanup_pid(uint32_t pid) {
   }
 }
 
-static const disp_api_t g_api = {
-    .call = disp_call,
-    .cleanup_pid = disp_cleanup_pid,
-};
-
-static int disp_drv_probe(driver_t *drv, void *ctx) {
-  (void)drv;
-  (void)ctx;
-  return (gpu_provider_active() || display_active()) ? 0 : -1;
-}
-
-static int disp_drv_init(driver_t *drv, void *ctx) {
-  (void)drv;
-  (void)ctx;
-  memset(g_bufs, 0, sizeof(g_bufs));
-  memset(g_texs, 0, sizeof(g_texs));
-  memset(g_rts, 0, sizeof(g_rts));
-  memset(g_fences, 0, sizeof(g_fences));
-  memset(g_exports, 0, sizeof(g_exports));
-  disp_api_register(&g_api);
-  klog("[display] ready (Reed SYS_DISP_*)\n");
-  return 0;
-}
-
-int kmod_init(void) {
-  driver_t d;
-  memset(&d, 0, sizeof(d));
-  strncpy(d.name, "display", DRIVER_NAME_MAX - 1);
-  strncpy(d.version, "1.0", DRIVER_VERSION_MAX - 1);
-  d.kind = DRIVER_KIND_CUSTOM;
-  d.class = DRIVER_CLASS_GPU;
-  d.flags = 0;
-  d.priority = 40; /* after display_virtio (prio via register) */
-  d.probe = disp_drv_probe;
-  d.init = disp_drv_init;
-
-  if (driver_register(&d) < 0)
-    return -1;
-  if (driver_load("display", NULL) < 0)
-    return -1;
-  return 0;
-}

@@ -32,6 +32,17 @@ inline tid_t get_id()
 }
 
 /* Low-level voluntary reschedule — not for pacing; prefer sleep(ms). */
+/* Scheduling priority 0..15 (default 8, higher runs first). */
+inline int set_priority(int prio, long tid = 0)
+{
+    return (int)hsrc::sdk::syscall2(SYS_THREAD_SETPRIO, tid, prio);
+}
+
+inline int get_priority(long tid = 0)
+{
+    return (int)hsrc::sdk::syscall1(SYS_THREAD_GETPRIO, tid);
+}
+
 inline void yield()
 {
     hsrc::sdk::yield(0);

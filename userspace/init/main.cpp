@@ -24,6 +24,8 @@ struct Unit {
 Unit g_units[] = {
     {"window-manager", 1, 0},
     {"os-shell",       1, 0},
+    {"rasterizer",     1, 0},  /* CPU 3D backend */
+    {"bundle-demo",    1, 0},  /* publish a bundle for it */
 };
 
 constexpr int kUnitCount = (int)(sizeof(g_units) / sizeof(g_units[0]));

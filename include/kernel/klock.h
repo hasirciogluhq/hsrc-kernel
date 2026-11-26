@@ -10,7 +10,7 @@
  *   spinlock_t     — XCHG + PAUSE test-and-test-and-spin
  *   ticketlock_t   — fair LOCK XADD ticket
  *   klock_t        — reentrant + irqsave wrapper over spinlock
- *   klock_disp      — disp_api + drivers_poll serialize
+ *   klock_disp      — DisplayController + drivers_poll serialize
  *
  * Waiting / events: <kernel/sync.h>
  */

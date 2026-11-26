@@ -6,7 +6,7 @@
 /*
  * Kilim — game-engine-style drawlist on Reed (ImGui DrawList analogue).
  * Emits quads/meshes into Reed; never writes framebuffer pixels itself.
- * Reed → display.kmod → GpuProvider does all raster/blit/compose.
+ * Reed → DisplayController (REED) → GpuProvider does all raster/blit/compose.
  */
 
 namespace kilim {

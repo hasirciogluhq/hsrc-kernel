@@ -1,6 +1,6 @@
 ---
 description: Frame scheduler, vsync, resize/move, and timing rules
-globs: src/drivers/display/**,userspace/sdk/**,userspace/window-manager/**,include/user/sdk/**
+globs: src/drivers/display/**,src/subsystems/graphics/**,userspace/sdk/**,userspace/window-manager/**,include/user/sdk/**
 alwaysApply: false
 ---
 

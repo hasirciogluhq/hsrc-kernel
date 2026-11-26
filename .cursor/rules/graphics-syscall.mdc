@@ -1,6 +1,6 @@
 ---
 description: Syscall, batching, and IPC rules for graphics performance
-globs: src/kernel/syscall.c,src/kernel/disp_api.c,userspace/sdk/**,include/user/disp.h,include/kernel/syscall.h,include/user/sdk/**
+globs: src/kernel/syscall.c,src/subsystems/graphics/**,userspace/sdk/**,include/user/disp.h,include/kernel/syscall.h,include/user/sdk/**
 alwaysApply: false
 ---
 
@@ -29,7 +29,7 @@ Grafik iş yükü tek `SYS_DISP_CALL` opcode kanalına batch'lenir. Kritik böl�
 - **S03** DO: Kilim API çağrıları userspace'te biriktirilir. DON'T: Her API için zorunlu syscall üretmek. Why: Userspace batch.
 - **S04** DO: Kernel yalnızca resource create/map/export ve scanout için haberdar edilir. DON'T: Her state için kernel round-trip. Why: Hot path sade.
 - **S05** DO: Syscall en kısa sürede döner; `klock_disp` kısa tutulur. DON'T: Handler içinde uzun iş yapmak. Why: Latency.
-- **S06** DO: Reed/Kilim/WM/provider yalnızca GPU submit yolunu kullanır. DON'T: Herhangi bir katmanda CPU pixel loop / SW raster / soft-GPU / CPU compose. Why: B23 GPU-only.
+- **S06** DO: Reed/Kilim/WM/GPU driver yalnızca GPU submit yolunu kullanır. DON'T: Herhangi bir katmanda CPU pixel loop / SW raster / soft-GPU / CPU compose. Why: B23 GPU-only.
 - **S07** DO: Context switch sayısını düşürecek batch tercih edilir. DON'T: Gereksiz thread hand-off. Why: TLB/cache maliyeti.
 - **S08** DO: Frame başına tek `DISP_OP_SCANOUT`. DON'T: Aynı frame içinde çoklu scanout. Why: Bandwidth + WM tek present.
 - **S09** DO: `SYS_INPUT_STATE` ve present commit ayrı kanallardan akar. DON'T: Input ile present'i tek kanalda karıştırmak. Why: Back-pressure.
@@ -43,7 +43,7 @@ Grafik iş yükü tek `SYS_DISP_CALL` opcode kanalına batch'lenir. Kritik böl�
 - **S17** DO: Blocking syscall içinde kısa iş yapılır. DON'T: Handler'da uzun loop. Why: Priority inversion.
 - **S18** DO: Hata kodları stabil ve döndürülür. DON'T: Sessiz ignore. Why: Debuggability.
 - **S19** DO: Yeni fonksiyonalite `DISP_OP_*` opcode ile eklenir. DON'T: Yeni top-level syscall açmak. Why: ABI şişkinliği önlenir.
-- **S20** DO: `drivers_poll` + `disp_api` `klock_disp` altında kısa çalışır. DON'T: Lock altında uzun iş. Why: Lock contention.
+- **S20** DO: `drivers_poll` + DisplayController `klock_disp` altında kısa çalışır. DON'T: Lock altında uzun iş. Why: Lock contention.
 - **S21** DO: Kernel command stream'i bounded şekilde execute eder. DON'T: Unbounded stream'i senkron yürütmek. Why: DoS.
 - **S22** DO: Commit/scanout atomik uygulanır. DON'T: Yarım state userspace'e görünmek. Why: Consistency.
 - **S23** DO: Hot path'te log yalnızca debug flag ile. DON'T: Her syscall'da log basmak. Why: I/O latency.
