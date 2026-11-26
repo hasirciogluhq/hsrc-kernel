@@ -67,10 +67,11 @@ static uint32_t mm_pick_va(process_t *lead, size_t bytes)
     }
 }
 
-/* Map one page of a VMA's contiguous backing, if it is not mapped yet. */
+/* Map one page of a VMA's contiguous backing with the VMA's own rights. */
 static int fault_map_vma_page(process_t *lead, const vma_t *v, uint32_t va)
 {
     uint32_t off, pa;
+    uint32_t flags = VMM_USER;
 
     if (!lead || !lead->as || !v || !v->pages)
         return -1;
@@ -81,19 +82,30 @@ static int fault_map_vma_page(process_t *lead, const vma_t *v, uint32_t va)
     off = va - v->start;
     if (off / PAGE_SIZE >= v->npages)
         return -1;
+    /*
+     * PROT enforcement: a page faulted in from a read-only VMA must NOT be
+     * mapped writable (it was, unconditionally, before this - that made
+     * PROT_READ a lie and mprotect() pointless).
+     */
+    if (v->prot & PROT_WRITE)
+        flags |= VMM_WRITE;
     pa = (uint32_t)(uintptr_t)v->pages + (off & ~(PAGE_SIZE - 1u));
-    return vmm_map_pages(lead->as, va, pa, 1, VMM_USER | VMM_WRITE);
+    return vmm_map_pages(lead->as, va, pa, 1, flags);
 }
 
 /* Grow the user stack down inside its reserve (contiguous backing). */
 static int fault_grow_stack(process_t *lead, uint32_t va)
 {
-    uint32_t low, pa;
+    uint32_t low, pa, flags = VMM_USER | VMM_WRITE;
 
     if (!lead || !lead->as || !lead->ustack_base || !lead->ustack_size)
         return -1;
     low = USER_STACK_TOP - lead->ustack_size;
-    if (va < low || va >= USER_STACK_TOP)
+    /* Below the reserve: this was a stack access that ran off the end. Tell
+     * the caller so it can report "stack overflow" instead of a bad address. */
+    if (va < low)
+        return MM_FAULT_STACK_OVERFLOW;
+    if (va >= USER_STACK_TOP)
         return -1;
     if (vmm_va_to_pa(lead->as, va))
         return 0;
@@ -101,8 +113,7 @@ static int fault_grow_stack(process_t *lead, uint32_t va)
     pa &= ~(PAGE_SIZE - 1u);
     /* Zero the page: a grown stack page must not expose stale heap bytes. */
     memset((void *)(uintptr_t)pa, 0, PAGE_SIZE);
-    return vmm_map_pages(lead->as, va & ~(PAGE_SIZE - 1u), pa, 1,
-                         VMM_USER | VMM_WRITE);
+    return vmm_map_pages(lead->as, va & ~(PAGE_SIZE - 1u), pa, 1, flags);
 }
 
 int mm_fault(struct process *p, uint32_t va, uint32_t err)
@@ -135,9 +146,7 @@ int mm_fault(struct process *p, uint32_t va, uint32_t err)
         }
     }
 
-    if (fault_grow_stack(lead, page) == 0)
-        return 0;
-    return -1;
+    return fault_grow_stack(lead, page);
 }
 
 long mm_mmap(process_t *p, uint32_t addr, size_t len, int prot, int flags,
@@ -309,5 +318,61 @@ int mm_msync(process_t *p, uint32_t addr, size_t len, int flags)
         vfs_lseek(snap.fd, (off_t)snap.offset, SEEK_SET);
         vfs_write(snap.fd, snap.pages, n);
     }
+    return 0;
+}
+
+int mm_protect(process_t *p, uint32_t addr, size_t len, int prot)
+{
+    vma_t *vmas;
+    process_t *lead;
+    uint32_t irqf;
+    uint32_t start, end, flags = VMM_USER;
+    int slot = -1;
+    int i;
+
+    if (!p || len == 0)
+        return -EINVAL;
+    if (addr & (PAGE_SIZE - 1u))
+        return -EINVAL;
+    /* Only the bits this kernel can honour. PROT_EXEC is accepted but has no
+     * effect yet: i386 without PAE has no NX bit (see plan.md FAZ 1/non-goals). */
+    if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))
+        return -EINVAL;
+    if (!(prot & PROT_READ) && !(prot & PROT_WRITE))
+        return -EINVAL; /* PROT_NONE is not supported: VA space is not managed */
+
+    lead = process_leader(p);
+    vmas = proc_vmas(p);
+    if (!vmas || !lead || !lead->as)
+        return -ENOMEM;
+
+    start = addr;
+    end = addr + (uint32_t)len;
+    if (end < start)
+        return -EINVAL;
+
+    /* The whole range must live inside ONE VMA (no split yet). */
+    irqf = process_table_lock_irqsave();
+    for (i = 0; i < VMA_MAX; i++) {
+        if (!vmas[i].used)
+            continue;
+        if (start >= vmas[i].start && start < vmas[i].end)
+            slot = i;
+        if (slot >= 0 && end <= vmas[slot].end)
+            break;
+        slot = -1;
+    }
+    if (slot < 0) {
+        process_table_unlock_irqrestore(irqf);
+        return -EINVAL;
+    }
+    vmas[slot].prot = prot;
+    process_table_unlock_irqrestore(irqf);
+
+    if (prot & PROT_WRITE)
+        flags |= VMM_WRITE;
+
+    if (vmm_protect_pages(lead->as, start, (end - start) / PAGE_SIZE, flags) < 0)
+        return -ENOMEM;
     return 0;
 }

@@ -27,6 +27,15 @@ typedef struct addrspace {
     uint32_t *pd;       /* page-directory VA (== PA; identity) */
     uint32_t  pd_phys;  /* CR3 value */
     int       refcnt;
+    /*
+     * Cross-CPU TLB coherency (see vmm_tlb_* below).
+     *   active_mask: bit per logical CPU that may hold this AS in CR3.
+     *                Maintained by the scheduler (bind/unbind), not guessed.
+     *   tlb_gen:     bumped on every PTE mutation, so tests/observers can
+     *                tell that a shootdown was requested.
+     */
+    volatile uint32_t active_mask;
+    volatile uint32_t tlb_gen;
 } addrspace_t;
 
 extern spinlock_t g_vmm_lock;
@@ -51,6 +60,29 @@ int vmm_unmap_pages(addrspace_t *as, uint32_t va, size_t npages);
 int vmm_identity_map_range(uint32_t pa, size_t len);
 
 uint32_t vmm_va_to_pa(addrspace_t *as, uint32_t va);
+
+/* PTE flags of a mapped page (VMM_PRESENT/WRITE/USER), 0 when unmapped. */
+uint32_t vmm_page_flags(addrspace_t *as, uint32_t va);
+
+/*
+ * Rewrite the access flags of already-mapped pages. Only the permission bits
+ * (VMM_WRITE | VMM_USER) are taken from `flags`; PRESENT is implied.
+ * Unmapped pages inside the range are skipped (demand-paging keeps them).
+ */
+int vmm_protect_pages(addrspace_t *as, uint32_t va, size_t npages,
+                      uint32_t flags);
+
+/*
+ * TLB coherency contract:
+ *   - every PTE mutation bumps as->tlb_gen and invalidates the local TLB;
+ *   - remote CPUs in as->active_mask get an IPI and flush on the spot;
+ *   - active_mask is updated by the scheduler around a CR3 switch, so a CPU
+ *     that never ran this AS is never shot down (no IPI storms).
+ */
+void vmm_bind_cpu(addrspace_t *as, int cpu);
+void vmm_unbind_cpu(addrspace_t *as, int cpu);
+void vmm_tlb_flush_local(void);
+void vmm_tlb_flush_local_pending(void); /* IPI handler path */
 
 /* Map kernel buffer pages into `as` at identity VA with U=1 (Reed textures). */
 int vmm_map_buf_user(addrspace_t *as, void *ptr, size_t len);

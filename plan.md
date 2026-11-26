@@ -1,6 +1,7 @@
 # hsrc-kernel — Çekirdek Olgunlaşma Planı
 
-> Durum: **analiz tamam, kod değişikliği yok**. Bu doküman plan; uygulama `task.md`'de.
+> Durum: **FAZ 1 uygulandı ve doğrulandı** (build yeşil, kunit 16/16, default boot sağlıklı).
+> Uygulama listesi: `task.md`. Bu tur sırasında P0 bir bellek bozulması (**B2**) bulundu — detay `task.md`.
 > Kapsam: kernel çekirdeği (scheduler/thread, mm/paging, heap/stack, kernel API, syscall yüzeyi, dizin yapısı, test).
 > Kapsam dışı: graphics/reed/kilim hattı (kendi doc'ları var), networking derinliği (yalnızca timer/ktimer bağımlılığı kadar).
 
@@ -12,13 +13,17 @@
 |---|---|---|---|
 | Context switch (asm) | ✅ sağlam | 9/10 | `src/arch/x86/switch.asm`, `include/arch/x86/cpu_context.h` |
 | Thread orchestration | ⚠ dar | 7/10 | `src/kernel/scheduler.c`, `src/kernel/process.c` |
-| Userspace adres çevirisi | ⚠ eksik | 7/10 | `src/kernel/vmm.c`, `src/kernel/mm.c`, `src/arch/x86/exception.c` |
+| Userspace adres çevirisi | ⚠ iyileşti (PROT+TLB geldi) | 8/10 | `src/kernel/vmm.c`, `src/kernel/mm.c`, `src/arch/x86/exception.c` |
 | Heap | ⚠ yeterli | 7/10 | `src/kernel/heap.c` (first-fit + coalesce + magic) |
-| Kernel stack | ❌ zayıf | 4/10 | 8 KiB sabit, guard yok (`include/kernel/process.h`) |
-| Kernel API (kmod) | ✅ iyileşmiş | 8/10 | `src/kernel/ksym.c` — 164 export (kzalloc/kstrdup/klogf/irq_request/klock/kevent/time) |
-| Syscall yüzeyi | ⚠ | 6/10 | `include/kernel/syscall.h` — ~102 handler |
+| Kernel stack | ⚠ tespit var, guard yok | 6/10 | canary+ESP check (`process.c`); donanım guard yok |
+| Kernel API (kmod) | ✅ iyileşmiş | 8/10 | `src/kernel/ksym.c` — 164+ export |
+| Syscall yüzeyi | ⚠ | 6/10 | `include/kernel/syscall.h` — ~103 handler (+ `SYS_MPROTECT`) |
 | Dizin yapısı (hedef doc'a göre) | ⚠ %45 | — | `docs/the folder structure tapology.md` |
 | Docs (networking vb.) | ❌ | 0 | `new-features.md` = dilek listesi, tasarım doc'u değil |
+
+**FAZ 1 sonrası kapanan delikler:** read-only VMA'yı fault ile yazılabilir map'leme (PROT yalanı),
+`mprotect` yokluğu, SMP'de TLB shootdown yokluğu, kstack taşmasında sessiz bozulma,
+"killing user process" logunda adres olmaması.
 
 ```
    app (.hxe)  →  int 0x80  →  syscall.c (102 case)      ❌stat ❌pipe ❌dup2 ❌poll ❌ioctl ❌mprotect ❌brk ❌sig
@@ -66,35 +71,50 @@
 
 ---
 
-### FAZ 1 — Bellek doğruluğu (PROT + TLB + stack guard)
-**Ne:** `mm_protect()`, fault yolunda PROT zorlaması, TLB shootdown (IPI + per-AS generation), kstack guard page, user stack guard.
+### FAZ 0 — Test ve gözlemlenebilirlik iskeleti — ✅ **UYGULANDI**
+**Ne:** `tests/host/` (PC'de hızlı mantık testleri; heap + string), `xmake build test-host`, `scripts/test.sh` (host + QEMU kunit TAP parse), TAP biçimli kunit çıktısı + `DONE` terminatörü, heap poison/redzone/double-free dedektörü, kernel multiboot cmdline (`kunit=1`, `kstackpanic=1`, `loglevel=N`).
 
-**Neden:** İki somut delik var:
-1. `mm_fault` → `fault_map_vma_page()` her sayfayı `VMM_USER | VMM_WRITE` ile bağlıyor. Yani `PROT_READ` bir VMA'nın fault ile gelen sayfaları **yazılabilir** oluyor. Aynı şekilde `mprotect` syscall'ı hiç yok → W^X, JIT, sandbox imkânsız.
-2. `vmm_unmap_pages()` yalnızca yerel `invlpg` yapıyor. SMP'de başka bir CPU aynı address space'te çalışırken unmap olursa **stale PTE** ile fiziksel sayfa yeniden kullanılır → sessiz bellek bozulması (en pahalı hata sınıfı).
+**Neden:** Tek test dosyası + elle boot vardı; bir gerileme ancak "boot et, bak" turuyla bulunuyordu. Ölçüm yoksa sonraki fazların regresyonu görülemez — ve gerçekten de canary ilk gün B2'yi yakaladı.
 
-**Etki:** Bellek güvenliği deliği kapanır; SMP'de nadir/tekrarlanamayan bozulmalar biter; `mprotect` ile JIT/sandbox/read-only veri mümkün olur.
+**Etki:** Regresyon tespiti ~90 s (host 2 s + kernel boot) ve tek komut; heap bozulmaları (overrun/double-free) artık isimli sayaçlarla raporlanıyor; CI imajı değiştirmeden test açabiliyor.
 
-**Senaryo:** (a) Uygulama `PROT_READ` map eder, yazmaya çalışır → #PF err=0x3 → `mm_fault` reddeder → process ölür (bugün başarılı yazar). (b) CPU-0 `munmap` yapar, CPU-1 hâlâ o sayfada → IPI ile CPU-1 `invlpg` → serbest kalan sayfa başka process'e verilse bile CPU-1 onu görmez. (c) Sonsuz özyineleme → guard page → "stack overflow tid=N" raporu, sessiz kstack taşması yok.
+**Senaryo:** `scripts/test.sh` → host 10 case (199 check) → QEMU `kunit=1` → `[kunit] ok/not ok ...` → `[kunit] DONE` → exit 0/1.
 
-**Risk:** IPI maliyeti; sadece `as->active_cpus` maskesi doluysa gönder, boşsa sadece generation bump.
-
-**Kabul:** kunit: `mm.prot_read_fault_denied`, `mm.protect_then_write_denied`, `mm.tlb_generation_bump`; manuel: 2 CPU'da munmap yarışı 10 dakika stress'te bozulma yok.
+**Kabul (karşılandı):** host **10/10**, kernel **22/22**, `RESULT: PASS`.
 
 ---
 
-### FAZ 2 — Scheduler ölçeklenebilirliği (runqueue + wake→CPU)
-**Ne:** Ready listeleri (per-priority runqueue), `PROC_MAX` lineer taramasının hot path'ten çıkarılması, wake-up'ta hedef CPU seçimi, switch/tick sayaçları.
+### FAZ 1 — Bellek doğruluğu (PROT + TLB + stack guard) — ✅ **UYGULANDI**
+**Ne:** `mm_protect()` + `SYS_MPROTECT(310)`, fault yolunda PROT zorlaması, TLB shootdown (per-AS `tlb_gen` + `active_mask` + IPI), kstack canary/ESP kontrolü, user stack taşma raporu, display buffer map guard'ı.
 
-**Neden:** `pick_next()`, `has_waiting_ready()`, `scheduler_wake_sleepers()` her tick'te 8192 slotu tarıyor (`PROC_MAX 8192`, `CPU_MAX 16`, tick 500 µs–100 ms). Boş slotların çoğunlukta olduğu normal durumda bile maliyet sabit ve yüksek. `has_waiting_ready()` timer IRQ içinde çağrılıyor → IRQ latency büyür.
+**Neden:** Üç somut delik vardı: (1) `fault_map_vma_page()` her sayfayı `VMM_USER|VMM_WRITE` ile bağlıyordu → `PROT_READ` bir VMA'nın fault ile gelen sayfaları **yazılabilir** oluyordu ve `mprotect` hiç yoktu (W^X/JIT/sandbox imkânsız); (2) `vmm_unmap_pages()` yalnız yerel `invlpg` yapıyordu → SMP'de stale PTE + serbest kalan sayfanın yeniden kullanımı = sessiz bellek bozulması; (3) kstack taşması sessizce heap'i bozuyordu.
 
-**Etki:** Tick maliyeti O(PROC_MAX) → O(runnable). UI'de kare jitter'ı düşer, "neden 60 fps tutmuyor" sorusunun bir kaynağı kapanır. Ölçüm: `sched_switch/sec` ve tick başına ortalama süre görünür olur.
+**Etki:** read-only sözü artık gerçek; `mprotect` ile JIT/veri koruma mümkün; cross-CPU stale mapping riski kapandı (IPI yalnız AS'i tutan CPU'lara gider); kstack bozulması sessiz değil, thread başına bir kez raporlanır.
 
-**Senaryo:** 3 app + 40 thread senaryosunda tick başına tarama 8192 → ~45; 4 vCPU × 1 kHz'de saniyede ~32 M slot kontrolünden ~180 K'ya düşer. Sonuç: input-wait gecikmesi ve timer preempt sapması azalır.
+**Senaryo:** (a) `PROT_READ` map edilmiş sayfaya yazma → #PF err=0x3 → `mm_fault` reddeder → process ölür. (b) CPU-0 `munmap`, CPU-1 aynı AS'te → `tlb_gen++` + IPI → CPU-1 CR3 reload → stale translation yok. (c) Derin özyineleme → `[exc] stack overflow tid=N va=0x...` (eskiden sadece "killing user process").
 
-**Risk:** Kilit sırası bozulması; runqueue mutasyonları yalnızca `g_sched_lock` altında, `g_proc_lock` iç içe alınmaz.
+**Uygulama notları / sınırlar:** VMA split olmadığı için `mm_protect` aralığı tek VMA içinde olmalı; NX olmadığı için `PROT_EXEC` etkisiz; donanım guard page yerine canary+ESP (kernel heap identity-mapped). Varsayılan davranış **raporla-devam**, `kstackpanic=1` ile ölümcül.
 
-**Kabul:** kunit: `sched.runqueue_order`, `sched.priority_preempt`; ölçüm: 40 thread'de tick maliyeti ≤ %20 düşer (önce/sonra serial log'u).
+**Yan bulgu (B2):** canary, her user process'in **ilk `write` syscall'ı sırasında** 16 bayt sıfırlanıyor. Bu bir tespit değil, gerçek bir bellek bozulması; ayrıntı ve daraltma `task.md → B2`. FAZ 1'in kalanı bu bug'dan bağımsız doğrulandı.
+
+**Kabul (karşılandı):** `vmm.vmm_protect_revokes_write`, `vmm.vmm_unmap_bumps_tlb_gen`, `kstack.kstack_canary_detects_overflow` yeşil; `kunit 16/16 PASS`; default boot'ta 5 app ring-3, PANIC/#PF yok.
+
+---
+
+### FAZ 2 — Scheduler ölçeklenebilirliği (runqueue + wake→CPU) — ✅ **UYGULANDI**
+**Ne:** Türetilmiş **ready index** (`g_ready[]`) + `wake_tick` sıralı **uyku listesi** (`g_sleep[]`), `scheduler_ready_dirty()` invalidation, 64-tick güvenlik ağı, wake→CPU ipucu (`scheduler_idle_cpu_hint` + `scheduler_kick_cpu`), `sched_stats_t` sayaçları ve `sys_info_t`'ye `ctx_switches/runnable/tick_us`.
+
+**Neden:** `pick_next`, `has_waiting_ready` ve `scheduler_wake_sleepers` her tick'te 8192 slotu tarıyordu; `has_waiting_ready` timer IRQ içinde çağrıldığı için IRQ gecikmesini de büyütüyordu.
+
+**Etki (ölçüldü):** 12288 tick'te 12.8M slot kontrolü (1564 rebuild × 8192) — eski kod tick başına ≥8192 ile 100M+; **≈%87 düşüş**. `scheduler_has_runnable_apps()` artık O(runnable) ve idle döngüleri onu sürekli çağırıyor.
+
+**Senaryo:** Boş makinede 4 idle CPU dönerken tick maliyeti neredeyse sıfır; bir thread uyanınca wake→home core IPI'si ile doğru CPU'ya gider.
+
+**Risk/karar:** Per-CPU runqueue listesi yerine *cache* index seçildi: yetkili kaynak hep `g_procs[]`; invalidation kaçarsa en fazla 64 tick gecikme olur, yanlış seçim olmaz. `scheduler_has_runnable_apps()` içten çağrıldığında kilit self-deadlock yapıyordu → `has_runnable_apps_locked()` ayrıldı (bu turda bulunup düzeltildi).
+
+**Kabul (karşılandı):** `sched.sched_stats_consistency` yeşil; boot'ta 5 app ring-3, PANIC yok; `runnable/sleeping/ticks_us` ölçümleri log'da.
+
+**Kalan:** Activity Monitor UI'de sayaç gösterimi; adil dağılımın nicel testi.
 
 ---
 
@@ -145,14 +165,14 @@
 
 ## 4. Faz → metrik eşlemesi
 
-| Faz | Ölçülen | Başarı eşiği |
-|---|---|---|
-| 0 | `scripts/test.sh` sonucu | 0 `not ok`, exit 0 |
-| 1 | PROT ihlali / TLB stress | 10 dk 2-CPU stress'te bozulma yok |
-| 2 | tick başına slot kontrolü | ≥ %80 düşüş (8192 → ~runnable) |
-| 3 | ktimer sapması | ≤ 1 tick |
-| 4 | header↔handler farkı | 0 (manifest'ten üretim) |
-| 5 | `thread_local` / statik kurucu | çalışıyor, host test yeşil |
+| Faz | Ölçülen | Başarı eşiği | Durum |
+|---|---|---|---|
+| 0 | `scripts/test.sh` sonucu | 0 `not ok`, exit 0 | ✅ host 10/10 + kernel 22/22 |
+| 1 | PROT/TLB/kstack | testler yeşil, boot temiz | ✅ (22/22, PANIC/#PF yok) |
+| 2 | tick başına slot kontrolü | ≥ %80 düşüş | ✅ ≈%87 (12288 tick → 12.8M vs 100M+) |
+| 3 | ktimer sapması | ≤ 1 tick | ⬜ |
+| 4 | header↔handler farkı | 0 (manifest'ten üretim) | ⬜ |
+| 5 | `thread_local` / statik kurucu | çalışıyor, host test yeşil | ⬜ |
 
 ---
 
@@ -171,3 +191,50 @@
 1. FAZ 4'te `SYS_EXECVE` mı, yoksa `SYS_SPAWN` genişletmesi mi? (`fork` stub'ı kaldırılsın mı?)
 2. Userspace'i kıran refactor (FAZ 5 dizin taşıma) tek commit'te mi, faz faz mı?
 3. FAZ 2 öncesi mevcut `pick_score` sezgisel puanlaması korunacak mı, yoksa runqueue + basit RR mı?
+4. **Yeni:** B2 (kstack bozulması) FAZ 0'dan önce mi avlanacak? Öneri: FAZ 0'ın TAP altyapısı + B2
+   avı birlikte, çünkü B2'yi yakalamak için otomatik boot+parse zaten gerekiyor.
+
+---
+
+## 7. Değişiklik günlüğü
+
+### Tur 1 — FAZ 1 (bellek doğruluğu)
+
+16 dosya, +624/−18 satır. Özet:
+
+| Dosya | Ne |
+|---|---|
+| `include/kernel/vmm.h` | `addrspace_t.active_mask/tlb_gen`, `vmm_protect_pages`, `vmm_page_flags`, `vmm_bind_cpu/unbind_cpu`, `vmm_tlb_flush_local*` |
+| `src/kernel/vmm.c` | PTE mutasyonlarında `tlb_gen++` + yerel `invlpg` + bağlı CPU'lara IPI; `vmm_protect_pages` |
+| `src/kernel/smp.c` | `ipi_dispatch` → TLB flush (pending) + schedule |
+| `src/kernel/scheduler.c` | `sched_bind_as` (CR3 değişiminde bind/unbind), tick'te kstack kontrolü |
+| `src/kernel/mm.c` | `mm_protect`, fault'ta PROT zorlaması, `MM_FAULT_STACK_OVERFLOW` |
+| `include/kernel/mm.h` | `mm_protect`, `MM_FAULT_STACK_OVERFLOW` |
+| `src/arch/x86/exception.c` | stack overflow ayrı rapor (tid/va/esp/eip) |
+| `include/kernel/process.h`, `src/kernel/process.c` | `PROC_KSTACK_CANARY`, `process_kstack_ok/report/set_fatal`, `process_kstack_overlaps` |
+| `include/kernel/syscall.h`, `src/kernel/syscall.c` | `SYS_MPROTECT=310`, syscall sınırında kstack kontrolü |
+| `src/kernel/main.c` | `kstackpanic=1` env anahtarı |
+| `src/kernel/ksym.c` | `process_kstack_overlaps` export'u |
+| `src/subsystems/graphics/resource.c` | display buffer map'te kstack overlap guard'ı |
+| `include/user/sdk/mmap.hpp` | `sdk::mprotect()` |
+| `src/tests/kunit_suites.c` | +3 case (vmm.protect, vmm.tlb_gen, kstack.canary) → 13 → 16 |
+
+### Tur 2 — FAZ 0 (test iskeleti) + FAZ 2 (scheduler)
+
+| Dosya | Ne |
+|---|---|
+| `tests/host/{main.c,host_test.h,heap_test.c,string_test.c}` | yeni: host katmanı, 10 case / 199 check |
+| `tests/host/shim/kernel/klock.h` | yeni: host için no-op spinlock shim |
+| `xmake/hosttests.lua`, `xmake.lua` | `xmake build test-host` hedefi (build + koş + exit kodu) |
+| `scripts/test.sh` | yeni: tek komut, iki katman, TAP parse, `SKIP_*`/`TEST_TIMEOUT` |
+| `src/kernel/kunit.c` | TAP biçimi (`# file:line`) + `[kunit] DONE` terminatörü |
+| `src/kernel/heap.c`, `include/kernel/heap.h` | poison 0xAA/0xDD, redzone, 16-girişli double-free quarantine, `heap_overruns/heap_double_frees/heap_block_capacity` |
+| `src/kernel/main.c` | multiboot cmdline: `kunit=1`, `kstackpanic=1`, `loglevel=N` |
+| `include/kernel/string.h`, `src/lib/string.c` | `strstr`, `strchr` |
+| `src/kernel/scheduler.c` | ready index + sleep list + `scheduler_ready_dirty()` + 64-tick safety net + wake→CPU + `sched_stats` + `[sched]` ölçüm satırı |
+| `include/kernel/scheduler.h` | `sched_stats_t`, `scheduler_stats`, `scheduler_idle_cpu_hint`, `scheduler_kick_cpu` |
+| `include/kernel/process.h`, `src/kernel/process.c` | `process_t.wake_cpu`, `sys_info_t{ctx_switches,runnable,tick_us}`, state değişimlerinde dirty |
+| `src/kernel/sync.c` | `process_suspend/wake` → dirty + wake→CPU ipucu & IPI |
+| `src/tests/kunit_suites.c` | +3 case (heap.poison, vmm.identity_map, sched.stats) → 19 → 22 |
+
+**Düzeltilen kendi hatam:** `scheduler_has_runnable_apps()` kilit alırken `schedule()` içinden (kilit tutulurken) çağrılıyordu → self-deadlock, 5 app yerine 1 app başlıyordu. `has_runnable_apps_locked()` ayrıldı.

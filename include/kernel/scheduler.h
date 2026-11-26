@@ -18,6 +18,30 @@ typedef struct sched_params {
     uint32_t threads_max;     /* per-process thread cap */
 } sched_params_t;
 
+/*
+ * Live scheduler counters (FAZ 2 / T2.4). Cheap to read: no locks, values may
+ * be one tick stale, which is fine for a monitor.
+ */
+typedef struct sched_stats {
+    uint64_t ctx_switches; /* context switches since boot */
+    uint64_t ticks;        /* timer ticks observed */
+    uint32_t runnable;     /* READY + RUNNING OS threads right now */
+    uint32_t ready_peak;   /* high-water mark of `runnable` */
+    uint32_t sleeping;     /* SUSPENDED threads */
+    uint32_t tick_us;      /* current tick period */
+    uint32_t ready_rebuilds; /* how often the derived index was rebuilt */
+    uint64_t slot_scans;   /* PROC_MAX per rebuild; the old cost was per tick */
+} sched_stats_t;
+
+void scheduler_stats(sched_stats_t *out);
+/* Derived index invalidation: call after any p->state write (see
+ * scheduler.c "Runnable / sleeping index"). Cheap, IRQ-safe. */
+void scheduler_ready_dirty(void);
+/* Best idle CPU for a waking thread (home core preferred), -1 when none. */
+int  scheduler_idle_cpu_hint(process_t *p);
+/* IPI a single CPU so it re-enters the scheduler. */
+void scheduler_kick_cpu(int cpu);
+
 void scheduler_init(void);
 void scheduler_start(void);   /* never returns - run ready queue forever */
 void schedule(void);          /* pick next ready thread (coop or timer preempt) */

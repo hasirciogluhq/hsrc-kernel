@@ -18,14 +18,19 @@ typedef struct {
 static int user_page_fault(exc_regs_t *r, process_t *p)
 {
     uint32_t va = 0;
+    int rc;
 
     __asm__ volatile("mov %%cr2, %0" : "=r"(va));
     if (!p || !p->is_user || (r->cs & 3) != 3)
         return -1;
-    if (mm_fault(p, va, r->err_code) == 0)
+    rc = mm_fault(p, va, r->err_code);
+    if (rc == 0)
         return 0;
-
-    kerr("[exc] page fault pid=%u va=0x%x err=0x%x eip=0x%x\n",
+    if (rc == MM_FAULT_STACK_OVERFLOW)
+        kwarn("[exc] stack overflow tid=%u va=0x%x esp=0x%x eip=0x%x\n",
+              (uint32_t)p->tid, va, r->esp, r->eip);
+    else
+        kerr("[exc] page fault pid=%u va=0x%x err=0x%x eip=0x%x\n",
              (uint32_t)p->tid, va, r->err_code, r->eip);
     return -1;
 }

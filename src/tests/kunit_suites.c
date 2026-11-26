@@ -6,6 +6,7 @@
  * process or a device stays out of here.
  */
 
+#include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/irq.h>
 #include <kernel/kunit.h>
@@ -58,6 +59,43 @@ static void heap_calloc_overflow(void)
 {
     KUNIT_ASSERT_NULL(kcalloc(0x80000000u, 4));
     KUNIT_ASSERT_NULL(kcalloc(0, 4));
+}
+
+/*
+ * Debug instrumentation contract: poison fill on alloc, 0xDD on free, redzone
+ * overrun detected at kfree, double free counted. This is the class of bug that
+ * costs days (see B2 in task.md), so it gets a test of its own.
+ */
+static void heap_poison_and_redzone(void)
+{
+    uint8_t *p;
+    size_t cap;
+    uint32_t bad0;
+    uint32_t dbl0;
+
+    bad0 = heap_overruns();
+    dbl0 = heap_double_frees();
+    heap_set_poison(1);
+
+    p = (uint8_t *)kmalloc(64);
+    KUNIT_ASSERT_NOT_NULL(p);
+    KUNIT_EXPECT_EQ(p[0], HEAP_POISON_ALLOC);
+    KUNIT_EXPECT_EQ(p[63], HEAP_POISON_ALLOC);
+
+    cap = heap_block_capacity(p);
+    KUNIT_ASSERT_TRUE(cap >= 64u);
+    p[cap] = 0x5A; /* write into the redzone -> overrun must be counted */
+    kfree(p);
+    KUNIT_EXPECT_EQ(heap_overruns(), bad0 + 1u);
+
+    p = (uint8_t *)kmalloc(32);
+    KUNIT_ASSERT_NOT_NULL(p);
+    kfree(p);
+    KUNIT_EXPECT_EQ(p[0], HEAP_POISON_FREE); /* freed memory is obviously dead */
+    kfree(p);                              /* double free */
+    KUNIT_EXPECT_EQ(heap_double_frees(), dbl0 + 1u);
+
+    heap_set_poison(0);
 }
 
 /* ---- formatting --------------------------------------------------------- */
@@ -165,8 +203,241 @@ static void vmm_map_translate_unmap(void)
     addrspace_destroy(as);
 }
 
-/* ---- scheduler ---------------------------------------------------------- */
+/* PROT enforcement: a mapping demoted to read-only must lose VMM_WRITE in the
+ * page table itself (not just in the VMA record). */
+static void vmm_protect_revokes_write(void)
+{
+    addrspace_t *as = addrspace_create();
+    void *pages;
+    uint32_t va = 0x31000000u;
+    uint32_t pa;
+    uint32_t gen;
 
+    KUNIT_ASSERT_NOT_NULL(as);
+    pages = mm_alloc_pages(1);
+    KUNIT_ASSERT_NOT_NULL(pages);
+    pa = (uint32_t)(uintptr_t)pages;
+    KUNIT_ASSERT_EQ(vmm_map_pages(as, va, pa, 1, VMM_USER | VMM_WRITE), 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(as, va) & VMM_WRITE) != 0);
+
+    gen = as->tlb_gen;
+    KUNIT_ASSERT_EQ(vmm_protect_pages(as, va, 1, VMM_USER), 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(as, va) & VMM_WRITE) == 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(as, va) & VMM_USER) != 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(as, va) & VMM_PRESENT) != 0);
+    /* PTE mutation must request a TLB invalidation. */
+    KUNIT_EXPECT_TRUE(as->tlb_gen > gen);
+
+    mm_free_pages(pages, 1);
+    addrspace_destroy(as);
+}
+
+/* Every unmap bumps tlb_gen so a stale translation can never survive on a CPU
+ * that had this address space bound. */
+static void vmm_unmap_bumps_tlb_gen(void)
+{
+    addrspace_t *as = addrspace_create();
+    void *pages;
+    uint32_t va = 0x32000000u;
+    uint32_t gen;
+
+    KUNIT_ASSERT_NOT_NULL(as);
+    pages = mm_alloc_pages(1);
+    KUNIT_ASSERT_NOT_NULL(pages);
+    KUNIT_ASSERT_EQ(vmm_map_pages(as, va, (uint32_t)(uintptr_t)pages, 1,
+                                  VMM_USER | VMM_WRITE), 0);
+    gen = as->tlb_gen;
+    KUNIT_ASSERT_EQ(vmm_unmap_pages(as, va, 1), 0);
+    KUNIT_EXPECT_TRUE(as->tlb_gen > gen);
+    KUNIT_EXPECT_EQ(vmm_va_to_pa(as, va), 0);
+    KUNIT_EXPECT_EQ(vmm_page_flags(as, va), 0);
+    mm_free_pages(pages, 1);
+    addrspace_destroy(as);
+}
+
+/* ---- mm (end-to-end through the real fault / mprotect paths) ------------- */
+
+/*
+ * Synthetic process: mm_fault()/mm_protect() only read leader fields
+ * (is_user, as, vmas[], ustack_*) - exactly what the syscall layer hands them.
+ * Static storage: process_t does not fit comfortably on a kernel stack.
+ */
+static process_t g_fake;
+
+static void fake_process_init(uint32_t va, int prot)
+{
+    process_t *p = &g_fake;
+
+    memset(p, 0, sizeof(*p));
+    p->pid = 1;
+    p->tid = 1;
+    p->group = NULL;
+    p->is_user = 1;
+    p->as = addrspace_create();
+    if (!p->as)
+        return;
+    p->vmas[0].start = va;
+    p->vmas[0].end = va + PAGE_SIZE;
+    p->vmas[0].prot = prot;
+    p->vmas[0].flags = MAP_PRIVATE;
+    p->vmas[0].fd = -1;
+    p->vmas[0].pages = mm_alloc_pages(1);
+    p->vmas[0].npages = 1;
+    p->vmas[0].used = 1;
+}
+
+static void fake_process_free(void)
+{
+    process_t *p = &g_fake;
+
+    if (p->vmas[0].pages)
+        mm_free_pages(p->vmas[0].pages, 1);
+    if (p->as)
+        addrspace_destroy(p->as);
+    p->as = NULL;
+    p->vmas[0].used = 0;
+    p->vmas[0].pages = NULL;
+}
+
+/* A read-only VMA must not be faulted in writable, and a write fault on it is
+ * a real fault (this is the hole that made PROT_READ a lie). */
+static void mm_readonly_fault_not_writable(void)
+{
+    const uint32_t va = 0x33000000u;
+    process_t *p = &g_fake;
+
+    fake_process_init(va, PROT_READ);
+    KUNIT_ASSERT_NOT_NULL(p->as);
+    KUNIT_ASSERT_NOT_NULL(p->vmas[0].pages);
+
+    /* Write to a read-only mapping: refused before any mapping happens. */
+    KUNIT_EXPECT_EQ((uint32_t)mm_fault(p, va, 0x3), 0xFFFFFFFFu);
+    /* Read fault: serviced, but the PTE must stay read-only. */
+    KUNIT_ASSERT_EQ(mm_fault(p, va, 0x1), 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(p->as, va) & VMM_PRESENT) != 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(p->as, va) & VMM_USER) != 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(p->as, va) & VMM_WRITE) == 0);
+    /* ... and still refused now that the page is present. */
+    KUNIT_EXPECT_EQ((uint32_t)mm_fault(p, va, 0x3), 0xFFFFFFFFu);
+
+    fake_process_free();
+}
+
+/* mm_protect() is what SYS_MPROTECT calls: demote a writable mapping, prove the
+ * write is refused afterwards, and reject ranges it cannot honour. */
+static void mm_protect_demotes_mapping(void)
+{
+    const uint32_t va = 0x34000000u;
+    process_t *p = &g_fake;
+
+    fake_process_init(va, PROT_READ | PROT_WRITE);
+    KUNIT_ASSERT_NOT_NULL(p->as);
+    KUNIT_ASSERT_EQ(mm_fault(p, va, 0x2), 0); /* writable fault-in */
+    KUNIT_EXPECT_TRUE((vmm_page_flags(p->as, va) & VMM_WRITE) != 0);
+
+    KUNIT_ASSERT_EQ(mm_protect(p, va, PAGE_SIZE, PROT_READ), 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(p->as, va) & VMM_WRITE) == 0);
+    KUNIT_EXPECT_EQ((uint32_t)mm_fault(p, va, 0x3), 0xFFFFFFFFu);
+
+    /* Unaligned address, and a range outside every VMA, are refused. */
+    KUNIT_EXPECT_EQ((uint32_t)mm_protect(p, va + 4, PAGE_SIZE, PROT_READ),
+                    (uint32_t)-EINVAL);
+    KUNIT_EXPECT_EQ((uint32_t)mm_protect(p, 0x3A000000u, PAGE_SIZE, PROT_READ),
+                    (uint32_t)-EINVAL);
+
+    fake_process_free();
+}
+
+/* A stack access below its reserve is reported as an overflow, not as a random
+ * bad address (exception.c keys its message off this code). */
+static void mm_stack_overflow_reports(void)
+{
+    process_t *p = &g_fake;
+    uint32_t below;
+
+    fake_process_init(0x35000000u, PROT_READ | PROT_WRITE);
+    KUNIT_ASSERT_NOT_NULL(p->vmas[0].pages);
+    p->ustack_size = PAGE_SIZE;
+    p->ustack_base = (uint32_t *)p->vmas[0].pages;
+
+    below = USER_STACK_TOP - 2u * PAGE_SIZE;
+    KUNIT_EXPECT_EQ((uint32_t)mm_fault(p, below, 0x2),
+                    (uint32_t)MM_FAULT_STACK_OVERFLOW);
+
+    /* Inside the reserve: grows the stack and maps it writable. */
+    KUNIT_ASSERT_EQ(mm_fault(p, USER_STACK_TOP - PAGE_SIZE, 0x2), 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(p->as, USER_STACK_TOP - PAGE_SIZE) &
+                       VMM_WRITE) != 0);
+
+    p->ustack_base = NULL;
+    p->ustack_size = 0;
+    fake_process_free();
+}
+
+/* Late MMIO identity mapping (PCI BARs): in the shared kernel tables, U=0. */
+static void vmm_identity_map_mmio(void)
+{
+    const uint32_t pa = 0xE0000000u;
+    addrspace_t *kas = vmm_kernel_as();
+
+    KUNIT_ASSERT_NOT_NULL(kas);
+    KUNIT_ASSERT_EQ(vmm_identity_map_range(pa, PAGE_SIZE), 0);
+    KUNIT_EXPECT_EQ(vmm_va_to_pa(kas, pa), pa);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(kas, pa) & VMM_PRESENT) != 0);
+    KUNIT_EXPECT_TRUE((vmm_page_flags(kas, pa) & VMM_USER) == 0);
+}
+
+/* Index/stats consistency: the derived ready list must agree with the table,
+ * and the counters must be sane. This is the regression guard for T2.1/T2.4. */
+static void sched_stats_consistency(void)
+{
+    process_t **tab = process_table();
+    sched_stats_t st;
+    uint32_t manual = 0;
+
+    scheduler_ready_dirty();
+    (void)scheduler_has_runnable_apps(); /* forces the index rebuild */
+    scheduler_stats(&st);
+
+    for (int i = 0; i < PROC_MAX; i++) {
+        process_t *p = tab[i];
+        if (!p || p->is_idle)
+            continue;
+        if (p->state == PROC_READY || p->state == PROC_RUNNING)
+            manual++;
+    }
+    KUNIT_EXPECT_EQ(st.runnable, manual);
+    KUNIT_EXPECT_TRUE(st.ready_peak >= st.runnable);
+    KUNIT_EXPECT_TRUE(st.tick_us >= 500u && st.tick_us <= 100000u);
+}
+
+/* ---- kernel stack ------------------------------------------------------- */
+
+/* No hardware guard page (identity-mapped heap), so the canary + bounds check
+ * is the detector. This pins its contract. */
+static void kstack_canary_detects_overflow(void)
+{
+    static uint32_t stack[PROC_KSTACK_SIZE / 4] __attribute__((aligned(16)));
+    process_t p;
+
+    memset(&p, 0, sizeof(p));
+    p.kstack_base = stack;
+    p.kstack_top = (uint32_t)(uintptr_t)stack + PROC_KSTACK_SIZE;
+    stack[0] = PROC_KSTACK_CANARY;
+    KUNIT_ASSERT_EQ(process_kstack_ok(&p), 0);
+
+    stack[0] = 0xDEADBEEFu; /* simulated overflow into the guard word */
+    KUNIT_EXPECT_EQ(process_kstack_ok(&p), 0xFFFFFFFFu);
+
+    stack[0] = PROC_KSTACK_CANARY;
+    p.kstack_top = (uint32_t)(uintptr_t)stack + PROC_KSTACK_SIZE - 4;
+    KUNIT_EXPECT_EQ(process_kstack_ok(&p), 0xFFFFFFFFu); /* bogus geometry */
+
+    p.kstack_top = 0;
+    KUNIT_EXPECT_EQ(process_kstack_ok(&p), 0xFFFFFFFFu);
+}
+
+/* ---- scheduler ---------------------------------------------------------- */
 static void sched_priority_clamp(void)
 {
     /* Out of range priorities clamp instead of being rejected. */
@@ -194,6 +465,7 @@ static const kunit_case_t heap_cases[] = {
     KUNIT_CASE(heap_realloc_preserves),
     KUNIT_CASE(heap_strdup),
     KUNIT_CASE(heap_calloc_overflow),
+    KUNIT_CASE(heap_poison_and_redzone),
 };
 KUNIT_SUITE(heap, heap_cases);
 
@@ -221,12 +493,27 @@ KUNIT_SUITE(time, time_cases);
 
 static const kunit_case_t vmm_cases[] = {
     KUNIT_CASE(vmm_map_translate_unmap),
+    KUNIT_CASE(vmm_protect_revokes_write),
+    KUNIT_CASE(vmm_unmap_bumps_tlb_gen),
+    KUNIT_CASE(vmm_identity_map_mmio),
 };
 KUNIT_SUITE(vmm, vmm_cases);
+
+static const kunit_case_t mm_cases[] = {    KUNIT_CASE(mm_readonly_fault_not_writable),
+    KUNIT_CASE(mm_protect_demotes_mapping),
+    KUNIT_CASE(mm_stack_overflow_reports),
+};
+KUNIT_SUITE(mm, mm_cases);
+
+static const kunit_case_t kstack_cases[] = {
+    KUNIT_CASE(kstack_canary_detects_overflow),
+};
+KUNIT_SUITE(kstack, kstack_cases);
 
 static const kunit_case_t sched_cases[] = {
     KUNIT_CASE(sched_priority_clamp),
     KUNIT_CASE(sched_tick_params),
+    KUNIT_CASE(sched_stats_consistency),
 };
 KUNIT_SUITE(sched, sched_cases);
 
@@ -236,6 +523,8 @@ extern const kunit_suite_t kunit_suite_irq;
 extern const kunit_suite_t kunit_suite_event;
 extern const kunit_suite_t kunit_suite_time;
 extern const kunit_suite_t kunit_suite_vmm;
+extern const kunit_suite_t kunit_suite_mm;
+extern const kunit_suite_t kunit_suite_kstack;
 extern const kunit_suite_t kunit_suite_sched;
 
 const kunit_suite_t kunit_suites[] = {
@@ -246,6 +535,9 @@ const kunit_suite_t kunit_suites[] = {
       (uint32_t)(sizeof(event_cases) / sizeof(event_cases[0])) },
     { "time", time_cases, (uint32_t)(sizeof(time_cases) / sizeof(time_cases[0])) },
     { "vmm", vmm_cases, (uint32_t)(sizeof(vmm_cases) / sizeof(vmm_cases[0])) },
+    { "mm", mm_cases, (uint32_t)(sizeof(mm_cases) / sizeof(mm_cases[0])) },
+    { "kstack", kstack_cases,
+      (uint32_t)(sizeof(kstack_cases) / sizeof(kstack_cases[0])) },
     { "sched", sched_cases,
       (uint32_t)(sizeof(sched_cases) / sizeof(sched_cases[0])) },
     { NULL, NULL, 0 },

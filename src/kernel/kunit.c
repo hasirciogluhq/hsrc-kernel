@@ -86,7 +86,7 @@ void kunit_failf(const char *file, int line, const char *fmt, ...)
     buf[o.len < o.n ? o.len : o.n - 1u] = 0;
 
     (void)ksnprintf(msg, sizeof(msg), "%s:%d %s", file ? file : "?", line, buf);
-    kerr("[kunit]   %s\n", msg);
+    kerr("[kunit] # %s\n", msg);
 }
 
 int kunit_run_all(void)
@@ -99,7 +99,17 @@ int kunit_run_all(void)
     for (s = kunit_suites; s && s->name; s++)
         total += s->count;
 
-    kinfo("[kunit] 1..%u suites=%u\n", total, (uint32_t)0);
+    /*
+     * TAP-ish, prefixed by "[kunit]" so scripts/test.sh can grep it out of a
+     * boot log that also carries normal kernel output:
+     *   [kunit] 1..N            plan
+     *   [kunit] ok N - suite.case
+     *   [kunit] not ok N - suite.case
+     *   [kunit] # failure line (file:line what)
+     *   [kunit] PASS n/n | FAIL f/n
+     *   [kunit] DONE            terminator the harness waits for
+     */
+    kinfo("[kunit] 1..%u\n", total);
     for (s = kunit_suites; s && s->name; s++) {
         for (uint32_t i = 0; i < s->count; i++) {
             const kunit_case_t *c = &s->cases[i];
@@ -121,5 +131,6 @@ int kunit_run_all(void)
         kerr("[kunit] FAIL %u/%u\n", fails, n);
     else
         kinfo("[kunit] PASS %u/%u\n", n, n);
+    klog("[kunit] DONE\n");
     return (int)fails;
 }

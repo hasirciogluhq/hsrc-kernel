@@ -104,6 +104,7 @@ static const ksym_t g_ksyms[] = {
     { "kcalloc",            (void *)kcalloc },
     { "krealloc",           (void *)krealloc },
     { "kstrdup",            (void *)kstrdup },
+    { "process_kstack_overlaps", (void *)process_kstack_overlaps },
     { "ksnprintf",          (void *)ksnprintf },
     { "klogf",              (void *)klogf },
     { "klogf_cat",          (void *)klogf_cat },

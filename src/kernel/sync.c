@@ -127,12 +127,14 @@ void process_suspend(uint64_t wake_tick)
     p->wake_tick = wake_tick;
     p->state = PROC_SUSPENDED;
     process_table_unlock_irqrestore(flags);
+    scheduler_ready_dirty();
     process_snapshot_mark_dirty();
 }
 
 void process_wake(process_t *p)
 {
     uint32_t flags;
+    int woke = 0;
 
     if (!p)
         return;
@@ -142,8 +144,17 @@ void process_wake(process_t *p)
         p->wake_tick = 0;
         p->proc_wait_gen = 0;
         p->input_wait_active = 0;
+        woke = 1;
     }
     process_table_unlock_irqrestore(flags);
+    scheduler_ready_dirty();
+    if (woke) {
+        /* Steer the woken thread to a CPU that is already idle (T2.3): a
+         * targeted IPI instead of "broadcast and hope". */
+        p->wake_cpu = scheduler_idle_cpu_hint(p);
+        if (p->wake_cpu >= 0)
+            scheduler_kick_cpu(p->wake_cpu);
+    }
     process_snapshot_mark_dirty();
 }
 

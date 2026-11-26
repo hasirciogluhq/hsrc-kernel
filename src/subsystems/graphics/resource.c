@@ -383,6 +383,16 @@ static int map_disp_buf_for_caller(void *ptr, size_t len) {
   process_t *p = process_leader(process_current());
   if (!p || !p->as || !ptr || len == 0)
     return -1;
+  /*
+   * vmm_map_buf_user() rounds out to whole pages at the buffer's identity VA,
+   * so a wrong length would hand unrelated kernel heap to ring 3. Refuse any
+   * range that touches a live kernel stack before mapping.
+   */
+  if (process_kstack_overlaps((uint32_t)(uintptr_t)ptr, len)) {
+    KLOG_ERR("disp", "buffer 0x%x+%u overlaps a kernel stack - refused\n",
+             (uint32_t)(uintptr_t)ptr, (uint32_t)len);
+    return -1;
+  }
   return vmm_map_buf_user(p->as, ptr, len);
 }
 

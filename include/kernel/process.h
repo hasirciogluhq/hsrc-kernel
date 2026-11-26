@@ -15,6 +15,20 @@ struct addrspace;
 #define PROC_MAX         8192
 #define PROC_KSTACK_SIZE 8192
 /*
+ * Kernel-stack overflow detection.
+ *
+ * The stack comes from the heap and the kernel heap is identity-mapped, so a
+ * hardware guard page is NOT available: a hole below the stack would have to
+ * be punched into the shared kernel page tables (and every cloned address
+ * space), which would also hide real heap accesses. Instead:
+ *   - a canary word sits at the very bottom of every kstack;
+ *   - the running thread's ESP is bounds-checked once per timer tick and on
+ *     syscall entry.
+ * A hit is fatal (kpanic) because a corrupted kstack is silent memory damage.
+ */
+#define PROC_KSTACK_CANARY 0xC0DEF00Du
+#define PROC_KSTACK_ESP_MARGIN 32u
+/*
  * User stack — Windows-like per-binary reserve (PE SizeOfStackReserve ≈ 1 MiB).
  * Contiguous kmalloc today (no guard-page grow yet). exec_header.stack_size
  * selects size at spawn; 0 → DEFAULT. Clamp: MIN..MAX.
@@ -70,6 +84,10 @@ typedef struct sys_info {
     uint32_t used_ram_bytes;
     uint32_t free_ram_bytes;
     uint32_t process_count;
+    /* Live scheduler counters (T2.4). Appended, so earlier offsets are stable. */
+    uint64_t ctx_switches;
+    uint32_t runnable;
+    uint32_t tick_us;
 } sys_info_t;
 
 /*
@@ -131,6 +149,7 @@ typedef struct process {
     uint64_t     cpu_ticks;
     uint64_t     start_ticks;
     uint64_t     last_run_tick; /* for dynamic fair pick */
+    int          wake_cpu;      /* hint: CPU idle at wake time (-1 = none) */
     uint64_t     wake_tick;    /* tick when SUSPENDED may wake (~0 = event-only) */
     uint32_t     proc_wait_gen; /* non-zero: wait until snapshot generation changes */
     int          input_wait_active; /* 1 = suspended in SYS_INPUT_WAIT */
@@ -150,6 +169,17 @@ typedef struct process {
 } process_t;
 
 void        process_init(void);
+/* 0 = kstack intact and ESP in range, -1 = canary destroyed / ESP outside. */
+int         process_kstack_ok(process_t *p);
+/* Log (once per thread) that the kstack was corrupted from outside; kpanic
+ * instead when fatal mode is on (env kstackpanic=1). */
+/* 1 = this call logged the problem (first hit for that thread), 0 = already
+ * reported / stack fine. */
+int         process_kstack_report(process_t *p, const char *where);
+void        process_kstack_set_fatal(int on);
+int         process_kstack_fatal(void);
+/* 1 when [addr, addr+len) touches a live kernel stack (mapping guard). */
+int         process_kstack_overlaps(uint32_t addr, size_t len);
 process_t  *process_current(void);
 void        process_set_current(process_t *p);
 process_t **process_table(void);

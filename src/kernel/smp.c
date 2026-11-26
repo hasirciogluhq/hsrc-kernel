@@ -3,6 +3,7 @@
 #include <kernel/process.h>
 #include <kernel/heap.h>
 #include <kernel/string.h>
+#include <kernel/vmm.h>
 #include <arch/x86/cpu.h>
 #include <arch/x86/lapic.h>
 #include <arch/x86/gdt.h>
@@ -47,8 +48,11 @@ static void smp_install_trampoline(void)
 
 void ipi_dispatch(void)
 {
-    /* Reschedule kick: leave HLT or pick up Ready work. */
     lapic_eoi();
+    /* TLB shootdown asked us to drop stale translations before we run
+     * anything (a page may already be back in the free pool). */
+    vmm_tlb_flush_local_pending();
+    /* Reschedule kick: leave HLT or pick up Ready work. */
     schedule();
 }
 

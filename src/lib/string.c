@@ -92,3 +92,31 @@ int memcmp(const void *a, const void *b, size_t n)
     }
     return 0;
 }
+
+char *strchr(const char *s, int c)
+{
+    if (!s)
+        return NULL;
+    for (;; s++) {
+        if (*s == (char)c)
+            return (char *)s;
+        if (!*s)
+            return NULL;
+    }
+}
+
+char *strstr(const char *haystack, const char *needle)
+{
+    size_t n;
+
+    if (!haystack || !needle)
+        return NULL;
+    n = strlen(needle);
+    if (n == 0)
+        return (char *)haystack;
+    for (; *haystack; haystack++) {
+        if (*haystack == *needle && strncmp(haystack, needle, n) == 0)
+            return (char *)haystack;
+    }
+    return NULL;
+}

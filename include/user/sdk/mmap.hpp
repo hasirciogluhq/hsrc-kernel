@@ -26,4 +26,11 @@ inline int msync(void *addr, size_t len, int flags)
     return (int)syscall3(SYS_MSYNC, (long)addr, (long)len, flags);
 }
 
+/* mprotect(2): change rights of an existing mapping (W^X groundwork).
+ * The range must stay inside one mapping until VMA split lands. */
+inline int mprotect(void *addr, size_t len, int prot)
+{
+    return (int)syscall3(SYS_MPROTECT, (long)addr, (long)len, prot);
+}
+
 } // namespace hsrc::sdk

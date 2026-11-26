@@ -6,10 +6,16 @@
 #include <kernel/string.h>
 #include <kernel/sync.h>
 #include <kernel/errno.h>
+#include <kernel/log.h>
+#include <kernel/vmm.h>
 #include <arch/x86/gdt.h>
 #include <arch/x86/irq.h>
 #include <arch/x86/cpu.h>
+#include <arch/x86/lapic.h>
 #include <drivers/driver.h>
+
+static int proc_runnable(process_t *p, uint64_t now);
+static int has_runnable_apps_locked(void);
 
 /*
  * Per-CPU round-robin over OS threads.
@@ -33,6 +39,96 @@ static int g_prefer_other[CPU_MAX];
 static uint32_t g_tick_us = SCHED_TICK_US_DEFAULT;
 static uint32_t g_thread_life_us = SCHED_THREAD_LIFE_US_DEFAULT;
 
+/* Live counters (T2.4). Plain uint64_t increments under g_sched_lock. */
+static uint64_t g_ctx_switches;
+static uint64_t g_ticks_seen;
+static uint32_t g_ready_peak;
+static uint32_t g_sleep_peak;
+/* Scan accounting for the O(runnable) claim: one rebuild costs PROC_MAX slot
+ * checks, vs PROC_MAX on *every* tick in the old scheduler. */
+static uint32_t g_ready_rebuilds;
+static uint64_t g_slot_scans;
+
+static void sched_bind_as(process_t *from, process_t *to, int cpu);
+
+/*
+ * Runnable / sleeping index (FAZ 2 / T2.1-T2.2).
+ *
+ * The process table is a flat PROC_MAX (8192) array, so the old scheduler
+ * scanned all of it on every tick, every pick and every wake - O(8192) with a
+ * handful of real threads. These two arrays are a CACHE of the table:
+ *
+ *   g_ready[]  READY/RUNNING, non-idle threads (pick/has_waiting use this)
+ *   g_sleep[]  SUSPENDED threads with a deadline, sorted by wake_tick
+ *
+ * Any state change calls scheduler_ready_dirty(); the next scheduler entry
+ * rebuilds both arrays in one pass. Nothing here is authoritative - it is
+ * derived state, so a lost invalidation costs a delayed pick, never a wrong
+ * one, and kunit can rebuild+compare.
+ */
+static process_t *g_ready[PROC_MAX];
+static uint32_t   g_ready_n;
+static int        g_sleep[PROC_MAX];
+static uint32_t   g_sleep_n;
+static volatile uint32_t g_index_dirty = 1;
+
+void scheduler_ready_dirty(void)
+{
+    g_index_dirty = 1;
+}
+
+static void index_rebuild_locked(void)
+{
+    process_t **table = process_table();
+    uint64_t now = irq_timer_ticks();
+
+    g_ready_n = 0;
+    g_sleep_n = 0;
+    for (int i = 0; i < PROC_MAX; i++) {
+        process_t *p = table[i];
+        uint32_t ins;
+
+        if (!p || p->state == PROC_UNUSED || p->state == PROC_ZOMBIE)
+            continue;
+        if (!p->is_idle && proc_runnable(p, now)) {
+            if (g_ready_n < PROC_MAX)
+                g_ready[g_ready_n++] = p;
+            continue;
+        }
+        /* Timed suspensions go into a wake_tick-sorted list; event-only waits
+         * (wake_tick == ~0) are woken by their event, not by the clock. */
+        if (p->state == PROC_SUSPENDED && p->wake_tick != ~(uint64_t)0) {
+            if (g_sleep_n >= PROC_MAX)
+                continue;
+            ins = g_sleep_n;
+            while (ins > 0) {
+                process_t *prev = table[g_sleep[ins - 1]];
+                if (!prev || prev->wake_tick <= p->wake_tick)
+                    break;
+                g_sleep[ins] = g_sleep[ins - 1];
+                ins--;
+            }
+            g_sleep[ins] = p->slot;
+            g_sleep_n++;
+        }
+    }
+    g_index_dirty = 0;
+    g_ready_rebuilds++;
+    g_slot_scans += PROC_MAX;
+}
+
+static void index_sync_locked(void)
+{
+    if (g_index_dirty)
+        index_rebuild_locked();
+    if (g_ready_n > g_ready_peak)
+        g_ready_peak = g_ready_n;
+    if (g_sleep_n > g_sleep_peak)
+        g_sleep_peak = g_sleep_n;
+}
+
+void scheduler_ready_dirty(void);
+
 static uint32_t life_ticks_from(uint32_t tick_us, uint32_t life_us)
 {
     uint32_t t;
@@ -47,6 +143,53 @@ static uint32_t life_ticks_from(uint32_t tick_us, uint32_t life_us)
     if (t > 100000)
         t = 100000;
     return t;
+}
+
+void scheduler_stats(sched_stats_t *out)
+{
+    if (!out)
+        return;
+    out->ctx_switches = g_ctx_switches;
+    out->ticks = g_ticks_seen;
+    out->runnable = g_ready_n;
+    out->ready_peak = g_ready_peak;
+    out->sleeping = g_sleep_n;
+    out->tick_us = g_tick_us ? g_tick_us : SCHED_TICK_US_DEFAULT;
+    out->ready_rebuilds = g_ready_rebuilds;
+    out->slot_scans = g_slot_scans;
+}
+
+int scheduler_idle_cpu_hint(process_t *p)
+{
+    int home = -1;
+
+    if (p && !p->is_idle)
+        home = p->home_cpu;
+    if (home >= 0 && home < cpu_count()) {
+        struct cpu *c = cpu_get(home);
+        if (c && c->online && (!c->current || c->current->is_idle))
+            return home;
+    }
+    for (int i = 0; i < cpu_count(); i++) {
+        struct cpu *c = cpu_get(i);
+        if (!c || !c->online)
+            continue;
+        if (!c->current || c->current->is_idle)
+            return i;
+    }
+    return -1;
+}
+
+void scheduler_kick_cpu(int cpu)
+{
+    struct cpu *c;
+
+    if (cpu < 0 || cpu >= cpu_count() || cpu == cpu_id())
+        return;
+    c = cpu_get(cpu);
+    if (!c || !c->online)
+        return;
+    lapic_send_ipi(c->apic_id, LAPIC_IPI_VECTOR);
 }
 
 uint32_t scheduler_tick_us(void)
@@ -220,31 +363,33 @@ static int pick_score(process_t *p, int cpu)
     if (p->last_run_tick < 0xFFFFFFFFu)
         score += (int)(0xFFu - (p->last_run_tick & 0xFFu));
 
+    /* A thread that was woken while this CPU sat idle should land here: no
+     * cross-CPU migration, no second kick. */
+    if (p->wake_cpu == cpu)
+        score += 200;
+
     return score;
 }
 
 /* True if a different Ready (waiting) thread could run on this CPU. */
 static int has_waiting_ready(process_t *cur, int cpu)
 {
-    process_t **table = process_table();
     uint64_t now = irq_timer_ticks();
 
-    for (int i = 0; i < PROC_MAX; i++) {
-        process_t *p = table[i];
+    index_sync_locked();
+    for (uint32_t i = 0; i < g_ready_n; i++) {
+        process_t *p = g_ready[i];
+
         if (!p || p->is_idle || p == cur)
             continue;
-        /* Ready, or timed-suspend whose wake_tick already elapsed. */
-        if (p->state == PROC_READY) {
-            /* ok */
-        } else if (p->state == PROC_SUSPENDED &&
-                   p->wake_tick != ~(uint64_t)0 && p->wake_tick <= now) {
-            /* ok - will be woken on pick */
-        } else {
-            continue;
-        }
         if (!proc_can_run_on(p, cpu, cur))
             continue;
-        return 1;
+        if (p->state == PROC_READY)
+            return 1;
+        /* A timed suspension whose deadline passed will be woken on pick. */
+        if (p->state == PROC_SUSPENDED && p->wake_tick != ~(uint64_t)0 &&
+            p->wake_tick <= now)
+            return 1;
     }
     return 0;
 }
@@ -255,27 +400,25 @@ static int has_waiting_ready(process_t *cur, int cpu)
  */
 static process_t *pick_next(process_t *cur, int cpu, int prefer_other)
 {
-    process_t **table = process_table();
     uint64_t now = irq_timer_ticks();
-    process_t *fallback_idle = NULL;
     process_t *best = NULL;
+    process_t *fallback_idle = NULL;
     int best_score = -0x7FFFFFFF;
-    int start;
 
-    start = cur && cur->slot >= 0 && cur->slot < PROC_MAX ? cur->slot : 0;
-
-    for (int i = 0; i < PROC_MAX; i++) {
-        int idx = (start + i) % PROC_MAX;
-        process_t *p = table[idx];
+    /*
+     * Work only over the derived ready list (state changes invalidate it), not
+     * over all PROC_MAX slots. Idle threads are kept out of g_ready and are
+     * offered separately as a fallback.
+     */
+    index_sync_locked();
+    for (uint32_t i = 0; i < g_ready_n; i++) {
+        process_t *p = g_ready[i];
         int score;
 
+        if (!p || p->is_idle)
+            continue;
         if (!proc_runnable(p, now) || !proc_can_run_on(p, cpu, cur))
             continue;
-        if (p->is_idle) {
-            if (!fallback_idle)
-                fallback_idle = p;
-            continue;
-        }
         if (prefer_other && p == cur)
             continue;
 
@@ -289,13 +432,24 @@ static process_t *pick_next(process_t *cur, int cpu, int prefer_other)
 
     if (best)
         return best;
-    /* Timeslice expired but nobody else - keep cur (caller refreshes slice). */
-    if (prefer_other && cur && proc_runnable(cur, now) &&
-        proc_can_run_on(cur, cpu, cur) && !cur->is_idle)
+
+    /* Nothing else runnable: keep cur, else hand over the idle thread. */
+    if (cur && !cur->is_idle && proc_runnable(cur, now) &&
+        proc_can_run_on(cur, cpu, cur))
         return cur;
-    if (cur && proc_runnable(cur, now) && proc_can_run_on(cur, cpu, cur) &&
-        !cur->is_idle)
-        return cur;
+
+    {
+        process_t **table = process_table();
+        for (int i = 0; i < PROC_MAX; i++) {
+            process_t *p = table[i];
+            if (!p || !p->is_idle)
+                continue;
+            if (proc_can_run_on(p, cpu, cur)) {
+                fallback_idle = p;
+                break;
+            }
+        }
+    }
     return fallback_idle;
 }
 
@@ -407,16 +561,37 @@ void scheduler_wake_sleepers(uint64_t now)
 {
     process_t **table = process_table();
     uint32_t flags = spin_lock_irqsave(&g_sched_lock);
+    uint32_t woken = 0;
+    uint32_t i;
 
-    for (int i = 0; i < PROC_MAX; i++) {
-        process_t *p = table[i];
-        if (!p || p->state != PROC_SUSPENDED)
+    /*
+     * Only the deadline-sorted list is considered, and only its head can be
+     * due: the old version scanned all PROC_MAX slots every tick.
+     */
+    index_sync_locked();
+    i = 0;
+    while (i < g_sleep_n) {
+        int slot = g_sleep[i];
+        process_t *p = (slot >= 0 && slot < PROC_MAX) ? table[slot] : NULL;
+
+        if (!p || p->state != PROC_SUSPENDED || p->wake_tick == ~(uint64_t)0) {
+            i++; /* stale entry: drop it from the list */
+            for (uint32_t j = i; j < g_sleep_n; j++)
+                g_sleep[j - 1] = g_sleep[j];
+            g_sleep_n--;
+            i--;
             continue;
-        if (p->wake_tick == ~(uint64_t)0)
-            continue;
-        if (p->wake_tick <= now)
-            process_wake(p);
+        }
+        if (p->wake_tick > now)
+            break; /* sorted: nothing after this is due either */
+        process_wake(p);
+        woken++;
+        /* process_wake() marks the index dirty; rebuild below. */
+        index_rebuild_locked();
+        i = 0;
     }
+    if (woken)
+        g_index_dirty = 1;
 
     spin_unlock_irqrestore(&g_sched_lock, flags);
 }
@@ -459,7 +634,7 @@ void schedule(void)
 
     next = pick_next(cur, cpu, prefer);
 
-    if (!next || (next->is_idle && !scheduler_has_runnable_apps())) {
+    if (!next || (next->is_idle && !has_runnable_apps_locked())) {
         spin_unlock_irqrestore(&g_sched_lock, flags);
         idle_halt();
         flags = spin_lock_irqsave(&g_sched_lock);
@@ -483,6 +658,8 @@ void schedule(void)
     next->state = PROC_RUNNING;
     next->cpu = cpu;
     next->last_run_tick = now;
+    next->wake_cpu = -1; /* hint consumed: the thread is on a CPU now */
+    g_index_dirty = 1;
     assign_home_cpu(next, cpu);
 
     if (cpu >= 0 && cpu < CPU_MAX && next != cur)
@@ -498,10 +675,15 @@ void schedule(void)
     if (cur && !cur->is_idle)
         g_switch_ticks++;
 
+    g_ctx_switches++;
+
     process_set_current(next);
     gdt_set_kernel_stack(next->kstack_top);
 
     old_ctx = (cur) ? &cur->ctx : &bootstrap_ctx[cpu];
+
+    /* Tell the TLB shootdown machinery which CPUs hold this address space. */
+    sched_bind_as(cur, next, cpu);
 
     /*
      * Kick idle APs when Ready OS threads can run elsewhere (no hard pin to
@@ -528,6 +710,31 @@ void schedule(void)
     spin_unlock_irqrestore(&g_sched_lock, flags);
 }
 
+/* Address space behind an OS thread, or NULL for kernel-only threads. The
+ * kernel identity map is global, so it is never tracked for shootdowns. */
+static addrspace_t *proc_as(process_t *p)
+{
+    process_t *lead;
+
+    if (!p || p->is_idle)
+        return NULL;
+    lead = process_leader(p);
+    return lead ? lead->as : NULL;
+}
+
+static void sched_bind_as(process_t *from, process_t *to, int cpu)
+{
+    addrspace_t *old_as = proc_as(from);
+    addrspace_t *new_as = proc_as(to);
+
+    if (old_as == new_as)
+        return;
+    if (old_as)
+        vmm_unbind_cpu(old_as, cpu);
+    if (new_as)
+        vmm_bind_cpu(new_as, cpu);
+}
+
 void scheduler_on_exit(process_t *p)
 {
     (void)p;
@@ -545,9 +752,30 @@ void scheduler_on_timer(void)
     cur = process_current();
     cpu = cpu_id();
     life = scheduler_life_ticks();
+    g_ticks_seen++;
+
+    /*
+     * Safety net: even if some state write forgot scheduler_ready_dirty(),
+     * the derived index is refreshed at least every 64 ticks (~224 ms).
+     */
+    if ((g_ticks_seen & 63u) == 0)
+        g_index_dirty = 1;
+
+    /* Periodic cost report (boot with loglevel=3 to see it): proves the
+     * O(runnable) claim - scans per tick is what the old code paid always. */
+    if ((g_ticks_seen & 1023u) == 0 && cpu == 0) {
+        kdbg("[sched] ticks=%u switches=%u rebuilds=%u scans=%u runnable=%u "
+             "sleeping=%u ticks_us=%u\n",
+             (uint32_t)g_ticks_seen, (uint32_t)g_ctx_switches, g_ready_rebuilds,
+             (uint32_t)g_slot_scans, g_ready_n, g_sleep_n, g_tick_us);
+    }
 
     if (cur && !cur->is_idle && cur->state == PROC_RUNNING)
         process_account_tick(cur);
+
+    /* Kernel stack canary + ESP bounds: once per tick, per running thread. */
+    if (cur && !cur->is_idle && process_kstack_ok(cur) != 0)
+        process_kstack_report(cur, "tick");
 
     if (cpu < 0 || cpu >= CPU_MAX)
         return;
@@ -592,20 +820,34 @@ int scheduler_current_is_idle(void)
     return cur && cur->is_idle;
 }
 
-int scheduler_has_runnable_apps(void)
+/* Caller already holds g_sched_lock (spinlocks are not recursive). */
+static int has_runnable_apps_locked(void)
 {
-    process_t **table = process_table();
-    uint64_t now = irq_timer_ticks();
     int cpu = cpu_id();
+    process_t *cur = process_current();
 
-    for (int i = 0; i < PROC_MAX; i++) {
-        process_t *p = table[i];
+    index_sync_locked();
+    for (uint32_t i = 0; i < g_ready_n; i++) {
+        process_t *p = g_ready[i];
         if (!p || p->is_idle)
             continue;
-        if (proc_runnable(p, now) && proc_can_run_on(p, cpu, process_current()))
+        if (proc_can_run_on(p, cpu, cur))
             return 1;
     }
     return 0;
+}
+
+int scheduler_has_runnable_apps(void)
+{
+    uint32_t flags;
+    int found;
+
+    /* Derived index: O(runnable), not O(PROC_MAX) - idle loops call this
+     * constantly on an otherwise empty machine. */
+    flags = spin_lock_irqsave(&g_sched_lock);
+    found = has_runnable_apps_locked();
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return found;
 }
 
 uint64_t scheduler_tick_count(void)

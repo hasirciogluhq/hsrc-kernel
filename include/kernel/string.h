@@ -16,6 +16,10 @@ void  *memset(void *dst, int c, size_t n);
 void  *memcpy(void *dst, const void *src, size_t n);
 void  *memmove(void *dst, const void *src, size_t n);
 int    memcmp(const void *a, const void *b, size_t n);
+/* First occurrence of `needle` in `haystack`, or NULL. */
+char  *strstr(const char *haystack, const char *needle);
+/* First occurrence of `c` in `s`, or NULL. */
+char  *strchr(const char *s, int c);
 
 #ifdef __cplusplus
 }

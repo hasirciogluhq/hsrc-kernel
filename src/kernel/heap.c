@@ -34,6 +34,67 @@ static heap_block_t *free_list;
 static size_t g_used;
 static spinlock_t g_heap_lock;
 
+/* Debug instrumentation, see heap.h. Off unless explicitly enabled. */
+static int g_poison;
+static uint32_t g_overruns;
+static uint32_t g_double_frees;
+
+/*
+ * Freed-pointer quarantine: a block that goes back to the wilderness loses its
+ * header, so a second kfree() cannot be recognised from the block itself. The
+ * last few freed pointers are remembered so the common double free is caught
+ * deterministically (works with poison on or off).
+ */
+#define HEAP_QUARANTINE 16u
+static void *g_quarantine[HEAP_QUARANTINE];
+static uint32_t g_quarantine_next;
+
+static int quarantine_hit(void *ptr)
+{
+    for (uint32_t i = 0; i < HEAP_QUARANTINE; i++) {
+        if (g_quarantine[i] == ptr)
+            return 1;
+    }
+    return 0;
+}
+
+static void quarantine_put(void *ptr)
+{
+    g_quarantine[g_quarantine_next] = ptr;
+    g_quarantine_next = (g_quarantine_next + 1u) % HEAP_QUARANTINE;
+}
+
+/* A pointer that came back from the allocator is no longer "already freed". */
+static void quarantine_drop(void *ptr)
+{
+    for (uint32_t i = 0; i < HEAP_QUARANTINE; i++) {
+        if (g_quarantine[i] == ptr)
+            g_quarantine[i] = NULL;
+    }
+}
+
+void heap_set_poison(int on)
+{
+    uint32_t flags = spin_lock_irqsave(&g_heap_lock);
+    g_poison = on ? 1 : 0;
+    spin_unlock_irqrestore(&g_heap_lock, flags);
+}
+
+int heap_poison_enabled(void)
+{
+    return g_poison;
+}
+
+uint32_t heap_overruns(void)
+{
+    return g_overruns;
+}
+
+uint32_t heap_double_frees(void)
+{
+    return g_double_frees;
+}
+
 static size_t align_up_sz(size_t n, size_t align)
 {
     return (n + (align - 1u)) & ~(align - 1u);
@@ -264,18 +325,53 @@ static void *finish_used(heap_block_t *b)
     return (uint8_t *)b + HEAP_HDR_SIZE;
 }
 
+/* Payload size actually requested from the allocator (poison adds redzone). */
+static size_t alloc_need(size_t size)
+{
+    return g_poison ? size + HEAP_REDZONE_SIZE : size;
+}
+
+/* Fresh payload: 0xAA fill + a redzone word in the last 4 bytes of the block. */
+static void mark_alloc(heap_block_t *b, size_t payload_size)
+{
+    if (!g_poison || !b || b->size < HEAP_HDR_SIZE + HEAP_REDZONE_SIZE)
+        return;
+    memset((uint8_t *)b + HEAP_HDR_SIZE, HEAP_POISON_ALLOC, payload_size);
+    *(uint32_t *)((uint8_t *)b + b->size - HEAP_REDZONE_SIZE) = HEAP_REDZONE;
+}
+
+/*
+ * Verify the redzone at the end of the block, then fill with 0xDD. A missing
+ * redzone means the caller wrote past its payload; count it and continue
+ * (refusing to free would only leak - the damage is already done).
+ */
+static void check_and_poison_free(heap_block_t *b)
+{
+    size_t payload;
+
+    if (!g_poison || !b || b->size < HEAP_HDR_SIZE + HEAP_REDZONE_SIZE)
+        return;
+    if (*(uint32_t *)((uint8_t *)b + b->size - HEAP_REDZONE_SIZE) != HEAP_REDZONE)
+        g_overruns++;
+    payload = b->size - HEAP_HDR_SIZE - HEAP_REDZONE_SIZE;
+    memset((uint8_t *)b + HEAP_HDR_SIZE, HEAP_POISON_FREE, payload);
+}
+
 /* Allocate `size` payload bytes with natural 16-byte payload alignment. */
 static void *alloc_raw_locked(size_t size)
 {
     heap_block_t *b;
     size_t need;
+    void *payload;
 
     size = align_up_sz(size, 16u);
-    need = align_up_sz(HEAP_HDR_SIZE + size, 16u);
+    need = align_up_sz(HEAP_HDR_SIZE + alloc_need(size), 16u);
     b = take_region(need);
     if (!b)
         return NULL;
-    return finish_used(b);
+    payload = finish_used(b);
+    mark_alloc(b, size);
+    return payload;
 }
 
 /*
@@ -294,7 +390,7 @@ static void *alloc_aligned_locked(size_t size, size_t align)
     size_t lead;
     size_t tail;
 
-    size = align_up_sz(size, 16u);
+    size = align_up_sz(alloc_need(align_up_sz(size, 16u)), 16u);
     /*
      * Worst case: HDR before the aligned user pointer, up to (align-1) bytes of
      * lead padding, plus HEAP_MIN_BLOCK slack so we can skip a sub-minimum lead
@@ -359,6 +455,7 @@ static void *alloc_aligned_locked(size_t size, size_t align)
     hdr->size = used_sz;
     hdr->magic = HEAP_MAGIC_USED;
     hdr->next = NULL;
+    mark_alloc(hdr, used_sz - HEAP_HDR_SIZE);
 
     if (tail >= HEAP_MIN_BLOCK)
         release_span((uint8_t *)hdr + used_sz, reg_end);
@@ -376,6 +473,7 @@ static void free_raw_locked_region(heap_block_t *blk)
 {
     if (!blk)
         return;
+    check_and_poison_free(blk);
     if (g_used >= blk->size)
         g_used -= blk->size;
     else
@@ -391,8 +489,12 @@ static void free_raw_locked(void *ptr)
         return;
 
     blk = (heap_block_t *)((uint8_t *)ptr - HEAP_HDR_SIZE);
-    if (!block_span_ok(blk) || blk->magic != HEAP_MAGIC_USED)
+    if (!block_span_ok(blk) || blk->magic != HEAP_MAGIC_USED) {
+        /* Free of a pointer whose header is already FREE/garbage: double free
+         * or an interior pointer. Count it; the block stays leaked on purpose. */
+        g_double_frees++;
         return;
+    }
 
     free_raw_locked_region(blk);
 }
@@ -408,6 +510,8 @@ void heap_init(void *start, size_t size)
     heap_base = NULL;
     heap_end = NULL;
     wilderness = NULL;
+    for (uint32_t i = 0; i < HEAP_QUARANTINE; i++)
+        g_quarantine[i] = NULL;
 
     if (!start || size < HEAP_MIN_BLOCK)
         return;
@@ -447,6 +551,8 @@ void *kmalloc_aligned(size_t size, size_t align)
     else
         out = alloc_aligned_locked(size, align);
 
+    if (out)
+        quarantine_drop(out);
     spin_unlock_irqrestore(&g_heap_lock, flags);
     return out;
 }
@@ -459,6 +565,12 @@ void kfree(void *ptr)
         return;
 
     flags = spin_lock_irqsave(&g_heap_lock);
+    if (quarantine_hit(ptr)) {
+        g_double_frees++;
+        spin_unlock_irqrestore(&g_heap_lock, flags);
+        return;
+    }
+    quarantine_put(ptr);
     free_raw_locked(ptr);
     spin_unlock_irqrestore(&g_heap_lock, flags);
 }
@@ -551,4 +663,18 @@ size_t heap_free(void)
     }
     spin_unlock_irqrestore(&g_heap_lock, flags);
     return n;
+}
+
+size_t heap_block_capacity(void *ptr)
+{
+    heap_block_t *blk;
+
+    if (!ptr || !g_poison)
+        return 0;
+    blk = (heap_block_t *)((uint8_t *)ptr - HEAP_HDR_SIZE);
+    if (!block_span_ok(blk) || blk->magic != HEAP_MAGIC_USED)
+        return 0;
+    if (blk->size < HEAP_HDR_SIZE + HEAP_REDZONE_SIZE)
+        return 0;
+    return blk->size - HEAP_HDR_SIZE - HEAP_REDZONE_SIZE;
 }

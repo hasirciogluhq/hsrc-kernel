@@ -1,7 +1,10 @@
 #include <kernel/vmm.h>
 #include <kernel/heap.h>
 #include <kernel/mm.h>
+#include <kernel/smp.h>
 #include <kernel/string.h>
+#include <arch/x86/cpu.h>
+#include <arch/x86/lapic.h>
 #include <drivers/console/serial.h>
 
 /*
@@ -24,6 +27,91 @@ static int g_vmm_ready;
 static void invlpg(uint32_t va)
 {
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+}
+
+/*
+ * Remote-TLB shootdown bookkeeping.
+ *   g_tlb_pending[cpu]: an IPI already asked this CPU to flush. We use the
+ *   single existing IPI vector (LAPIC_IPI_VECTOR) and let its handler flush
+ *   before it schedules - adding a second vector would only duplicate code.
+ */
+static volatile uint8_t g_tlb_pending[CPU_MAX];
+
+void vmm_tlb_flush_local(void)
+{
+    uint32_t cr3;
+
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile("mov %0, %%cr3" ::"r"(cr3) : "memory");
+}
+
+void vmm_tlb_flush_local_pending(void)
+{
+    int self = cpu_id();
+
+    if (self < 0 || self >= CPU_MAX)
+        return;
+    if (!g_tlb_pending[self])
+        return;
+    /* Clear first: a shootdown arriving during the flush sets it again and
+     * re-IPIs, so we never lose a request (worst case: one extra flush). */
+    g_tlb_pending[self] = 0;
+    vmm_tlb_flush_local();
+}
+
+/* Mark remote CPUs for a flush; returns the mask to IPI after the lock drops. */
+static uint32_t tlb_stage_locked(addrspace_t *as, int self)
+{
+    uint32_t mask;
+
+    if (!as)
+        return 0;
+    as->tlb_gen++;
+    mask = as->active_mask;
+    if (self >= 0 && self < CPU_MAX)
+        mask &= ~(1u << self);
+    for (int i = 0; i < CPU_MAX; i++) {
+        if (mask & (1u << i))
+            g_tlb_pending[i] = 1;
+    }
+    return mask;
+}
+
+static void tlb_shoot(uint32_t mask)
+{
+    for (int i = 0; i < CPU_MAX && mask; i++) {
+        cpu_t *c;
+
+        if (!(mask & (1u << i)))
+            continue;
+        mask &= ~(1u << i);
+        c = cpu_get(i);
+        if (!c || !c->online)
+            continue;
+        lapic_send_ipi(c->apic_id, LAPIC_IPI_VECTOR);
+    }
+}
+
+void vmm_bind_cpu(addrspace_t *as, int cpu)
+{
+    uint32_t irqf;
+
+    if (!as || cpu < 0 || cpu >= CPU_MAX)
+        return;
+    irqf = spin_lock_irqsave(&g_vmm_lock);
+    as->active_mask |= (1u << cpu);
+    spin_unlock_irqrestore(&g_vmm_lock, irqf);
+}
+
+void vmm_unbind_cpu(addrspace_t *as, int cpu)
+{
+    uint32_t irqf;
+
+    if (!as || cpu < 0 || cpu >= CPU_MAX)
+        return;
+    irqf = spin_lock_irqsave(&g_vmm_lock);
+    as->active_mask &= ~(1u << cpu);
+    spin_unlock_irqrestore(&g_vmm_lock, irqf);
 }
 
 static void load_cr3(uint32_t phys)
@@ -259,6 +347,7 @@ int vmm_map_pages(addrspace_t *as, uint32_t va, uint32_t pa, size_t npages,
                   uint32_t flags)
 {
     uint32_t irqf;
+    uint32_t shoot;
     size_t i;
     int rc = 0;
 
@@ -277,13 +366,16 @@ int vmm_map_pages(addrspace_t *as, uint32_t va, uint32_t pa, size_t npages,
         }
         invlpg(v);
     }
+    shoot = tlb_stage_locked(as, cpu_id());
     spin_unlock_irqrestore(&g_vmm_lock, irqf);
+    tlb_shoot(shoot);
     return rc;
 }
 
 int vmm_unmap_pages(addrspace_t *as, uint32_t va, size_t npages)
 {
     uint32_t irqf;
+    uint32_t shoot;
     size_t i;
 
     if (!as || !as->pd || npages == 0)
@@ -297,7 +389,66 @@ int vmm_unmap_pages(addrspace_t *as, uint32_t va, size_t npages)
         unmap_one(as->pd, v);
         invlpg(v);
     }
+    shoot = tlb_stage_locked(as, cpu_id());
     spin_unlock_irqrestore(&g_vmm_lock, irqf);
+    tlb_shoot(shoot);
+    return 0;
+}
+
+uint32_t vmm_page_flags(addrspace_t *as, uint32_t va)
+{
+    uint32_t irqf;
+    uint32_t pde, pte, *pt, flags = 0;
+
+    if (!as || !as->pd)
+        return 0;
+    irqf = spin_lock_irqsave(&g_vmm_lock);
+    pde = as->pd[PDE_INDEX(va)];
+    if (pde & VMM_PRESENT) {
+        pt = (uint32_t *)(uintptr_t)(pde & PTE_ADDR_MASK);
+        pte = pt[PTE_INDEX(va)];
+        flags = pte & (VMM_PRESENT | VMM_WRITE | VMM_USER);
+    }
+    spin_unlock_irqrestore(&g_vmm_lock, irqf);
+    return flags;
+}
+
+int vmm_protect_pages(addrspace_t *as, uint32_t va, size_t npages,
+                      uint32_t flags)
+{
+    uint32_t irqf;
+    uint32_t shoot;
+    uint32_t perm = flags & (VMM_WRITE | VMM_USER);
+    size_t i;
+
+    if (!as || !as->pd || npages == 0)
+        return -1;
+    if (va & (PAGE_SIZE - 1u))
+        return -1;
+
+    irqf = spin_lock_irqsave(&g_vmm_lock);
+    for (i = 0; i < npages; i++) {
+        uint32_t v = va + (uint32_t)i * PAGE_SIZE;
+        uint32_t pdi = PDE_INDEX(v);
+        uint32_t pti = PTE_INDEX(v);
+        uint32_t pde = as->pd[pdi];
+        uint32_t *pt;
+        uint32_t pte;
+
+        if (!(pde & VMM_PRESENT))
+            continue; /* never touched: the fault path maps it later */
+        pt = (uint32_t *)(uintptr_t)(pde & PTE_ADDR_MASK);
+        pte = pt[pti];
+        if (!(pte & VMM_PRESENT))
+            continue;
+        pt[pti] = (pte & PTE_ADDR_MASK) | perm | VMM_PRESENT;
+        if (perm & VMM_USER)
+            as->pd[pdi] |= VMM_USER;
+        invlpg(v);
+    }
+    shoot = tlb_stage_locked(as, cpu_id());
+    spin_unlock_irqrestore(&g_vmm_lock, irqf);
+    tlb_shoot(shoot);
     return 0;
 }
 

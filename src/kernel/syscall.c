@@ -1,5 +1,6 @@
 #include <kernel/syscall.h>
 #include <kernel/process.h>
+#include <kernel/log.h>
 #include <kernel/env.h>
 #include <kernel/argv.h>
 #include <kernel/exec.h>
@@ -1351,7 +1352,31 @@ static long do_shutdown(long fd, long how)
     return sock_shutdown(PROC_FD_SOCK_ID(enc), (int)how);
 }
 
+static long syscall_dispatch_inner(long n, long a1, long a2, long a3, long a4, long a5);
+
+/* Diagnostic: which syscall was running when the kstack canary broke. */
+static long g_last_syscall;
+
 long syscall_dispatch(long n, long a1, long a2, long a3, long a4, long a5)
+{
+    process_t *cur = process_current();
+    long r;
+
+    if (cur && process_kstack_ok(cur) != 0) {
+        if (process_kstack_report(cur, "syscall-enter"))
+            kerr("[syscall] first hit while entering n=%d (last=%d)\n", (int)n,
+                 (int)g_last_syscall);
+    }
+    r = syscall_dispatch_inner(n, a1, a2, a3, a4, a5);
+    if (cur && process_kstack_ok(cur) != 0) {
+        if (process_kstack_report(cur, "syscall-exit"))
+            kerr("[syscall] first hit while inside n=%d\n", (int)n);
+    }
+    g_last_syscall = n;
+    return r;
+}
+
+static long syscall_dispatch_inner(long n, long a1, long a2, long a3, long a4, long a5)
 {
     process_t *cur = process_current();
     if (cur && cur->kill_pending && n != SYS_EXIT) {
@@ -1420,6 +1445,8 @@ long syscall_dispatch(long n, long a1, long a2, long a3, long a4, long a5)
         return mm_munmap(process_current(), (uint32_t)a1, (size_t)a2);
     case SYS_MSYNC:
         return mm_msync(process_current(), (uint32_t)a1, (size_t)a2, (int)a3);
+    case SYS_MPROTECT:
+        return mm_protect(process_current(), (uint32_t)a1, (size_t)a2, (int)a3);
     case SYS_FLOCK: {
         process_t *p = process_current();
         flock_t fl;

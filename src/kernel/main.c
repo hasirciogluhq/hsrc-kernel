@@ -18,6 +18,7 @@
 #include <kernel/heap.h>
 #include <kernel/klock.h>
 #include <kernel/ksym.h>
+#include <kernel/string.h>
 #include <kernel/mm.h>
 #include <kernel/module.h>
 #include <kernel/netif.h>
@@ -84,6 +85,12 @@ static void log_level_from_etc(void)
       if (g_kunit_requested)
         kinfo("[boot] kunit requested\n");
     }
+    /* kstackpanic=1: a corrupted kernel stack stops the machine instead of
+     * being reported once and survived (see process_kstack_report). */
+    if (starts_with(p, "kstackpanic=")) {
+      process_kstack_set_fatal(p[12] == '1');
+      kinfo("[boot] kstackpanic=%d\n", process_kstack_fatal());
+    }
     if (starts_with(p, "loglevel=")) {
       int v = 0;
       const char *q = p + 9;
@@ -115,6 +122,38 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
     vga_print("bad multiboot magic\n");
     for (;;)
       __asm__ volatile("hlt");
+  }
+
+  /*
+   * Kernel command line (QEMU -append / GRUB). Used by scripts/test.sh so a
+   * CI boot can enable tests without rewriting /etc/environment in the image.
+   * Recognised: kunit=1, kstackpanic=1.
+   */
+  if ((mbi->flags & MULTIBOOT_INFO_CMDLINE) && mbi->cmdline) {
+    const char *cmd = (const char *)(uintptr_t)mbi->cmdline;
+
+    klog("[boot] cmdline: ");
+    klog(cmd);
+    klog("\n");
+    if (strstr(cmd, "kunit=1")) {
+      g_kunit_requested = 1;
+      kinfo("[boot] kunit requested (cmdline)\n");
+    }
+    if (strstr(cmd, "kstackpanic=1"))
+      process_kstack_set_fatal(1);
+    {
+      char *lp = strstr(cmd, "loglevel=");
+      if (lp) {
+        int v = 0;
+        lp += 9;
+        while (*lp >= '0' && *lp <= '9')
+          v = v * 10 + (*lp++ - '0');
+        if (v > (int)KLOG_LEVEL_MAX)
+          v = (int)KLOG_LEVEL_MAX;
+        klog_set_level((klog_level_t)v);
+        kinfo("[boot] cmdline log level %s\n", klog_level_name(klog_level()));
+      }
+    }
   }
 
   /*

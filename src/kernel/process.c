@@ -2,6 +2,7 @@
 #include <kernel/env.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
+#include <kernel/log.h>
 #include <kernel/bootmem.h>
 #include <kernel/mm.h>
 #include <kernel/vmm.h>
@@ -37,6 +38,9 @@ static spinlock_t g_proc_lock;
 static proc_page_t g_proc_page;
 static int         g_proc_page_dirty = 1;
 static uint64_t    g_proc_page_last_tick;
+
+/* kstack canary bookkeeping (defined next to process_kstack_ok). */
+static void kstack_clear_seen(int slot);
 
 uint32_t process_table_lock_irqsave(void)
 {
@@ -562,9 +566,11 @@ static process_t *alloc_process(const char *name, int need_ustack, uint32_t usta
         process_t *lead = process_leader(cur);
         p->ppid = lead ? lead->pid : 0;
         p->state = PROC_READY;
+        scheduler_ready_dirty();
         p->cpu = -1;
         p->home_cpu = -1;
         p->cpu_affinity = -1;
+        p->wake_cpu = -1;
         p->priority = PROC_PRIO_DEF;
         p->kill_pending = 0;
         p->group = NULL;
@@ -684,6 +690,9 @@ static void setup_kstack(process_t *p, void (*trampoline)(void (*)(void)), void 
      *   [esp]=trampoline, [esp+4]=dummy_ret, [esp+8]=entry
      */
     process_ctx_init(p);
+    /* Arm the overflow canary at the bottom of the stack (see process.h). */
+    p->kstack_base[0] = PROC_KSTACK_CANARY;
+    kstack_clear_seen(p->slot);
     *--sp = (uint32_t)entry;
     *--sp = 0; /* dummy return for trampoline */
     *--sp = (uint32_t)trampoline; /* ret eip */
@@ -863,6 +872,133 @@ void process_snapshot_publish(void)
 process_t *process_current(void)
 {
     return cpu_current()->current;
+}
+
+/* One-shot reporting bitset: a broken canary would otherwise log every tick. */
+static uint32_t g_kstack_seen_bits[PROC_MAX / 32];
+static int g_kstack_fatal;
+
+void process_kstack_set_fatal(int on)
+{
+    g_kstack_fatal = on ? 1 : 0;
+}
+
+int process_kstack_fatal(void)
+{
+    return g_kstack_fatal;
+}
+
+static int kstack_seen(int slot)
+{
+    if (slot < 0 || slot >= PROC_MAX)
+        return 0;
+    return (g_kstack_seen_bits[slot >> 5] & (1u << (slot & 31))) != 0;
+}
+
+static void kstack_mark_seen(int slot)
+{
+    if (slot < 0 || slot >= PROC_MAX)
+        return;
+    g_kstack_seen_bits[slot >> 5] |= (1u << (slot & 31));
+}
+
+static void kstack_clear_seen(int slot)
+{
+    if (slot < 0 || slot >= PROC_MAX)
+        return;
+    g_kstack_seen_bits[slot >> 5] &= ~(1u << (slot & 31));
+}
+
+/*
+ * True when [addr, addr+len) touches any live kernel stack.
+ *
+ * The graphics/driver path maps kernel buffers into a user address space at
+ * their identity VA (vmm_map_buf_user). A single wrong length there exposes
+ * unrelated kernel heap - including other threads' kernel stacks - to ring 3.
+ * Callers must refuse the mapping instead of guessing.
+ */
+int process_kstack_overlaps(uint32_t addr, size_t len)
+{
+    process_t **tab = process_table();
+    uint32_t lo = addr;
+    uint32_t hi = addr + (uint32_t)len;
+
+    if (hi < lo)
+        hi = 0xFFFFFFFFu;
+    for (int i = 0; i < PROC_MAX; i++) {
+        process_t *q = tab[i];
+        uint32_t kb, kt;
+
+        if (!q || q->state == PROC_UNUSED || !q->kstack_base)
+            continue;
+        kb = (uint32_t)(uintptr_t)q->kstack_base;
+        kt = q->kstack_top;
+        if (kt <= kb)
+            continue;
+        if (lo < kt && hi > kb)
+            return 1;
+    }
+    return 0;
+}
+
+int process_kstack_ok(process_t *p)
+{
+    uint32_t low, high, sp = 0;
+
+    if (!p || !p->kstack_base || !p->kstack_top)
+        return -1;
+    low = (uint32_t)(uintptr_t)p->kstack_base;
+    high = p->kstack_top;
+    if (high <= low || (high - low) != PROC_KSTACK_SIZE)
+        return -1;
+    if (p->kstack_base[0] != PROC_KSTACK_CANARY)
+        return -1;
+    /* Only the running thread has a meaningful ESP on this CPU. */
+    if (p == process_current()) {
+        __asm__ volatile("mov %%esp, %0" : "=r"(sp));
+        if (sp <= low + PROC_KSTACK_ESP_MARGIN || sp > high)
+            return -1;
+    }
+    return 0;
+}
+
+int process_kstack_report(process_t *p, const char *where)
+{
+    process_t *lead;
+    uint32_t sp = 0;
+
+    if (!p)
+        return 0;
+    if (process_kstack_ok(p) == 0)
+        return 0;
+    /*
+     * A destroyed canary means something outside this stack wrote into it.
+     * Report once per thread slot (this is checked every tick and at every
+     * syscall boundary) and never hide the first hit.
+     */
+    if (kstack_seen(p->slot))
+        return 0;
+    kstack_mark_seen(p->slot);
+
+    __asm__ volatile("mov %%esp, %0" : "=r"(sp));
+    lead = process_leader(p);
+    kerr("[kstack] CORRUPT tid=%u name=%s where=%s base=0x%x top=0x%x esp=0x%x "
+         "canary=0x%x w1=0x%x below=0x%x,0x%x ustack=0x%x+%u image=0x%x+%u\n",
+         (uint32_t)p->tid, p->name[0] ? p->name : "?", where ? where : "?",
+         (uint32_t)(uintptr_t)p->kstack_base, p->kstack_top, sp,
+         p->kstack_base[0], p->kstack_base[1], p->kstack_base[-1],
+         p->kstack_base[-2],
+         lead ? (uint32_t)(uintptr_t)lead->ustack_base : 0u,
+         lead ? lead->ustack_size : 0u,
+         lead ? (uint32_t)(uintptr_t)lead->image_pages : 0u,
+         lead ? (uint32_t)(lead->image_npages * PAGE_SIZE) : 0u);
+    if (g_kstack_fatal) {
+        kpanic("kstack corruption tid=%u name=%s where=%s base=0x%x top=0x%x esp=0x%x",
+               (uint32_t)p->tid, p->name[0] ? p->name : "?",
+               where ? where : "?", (uint32_t)(uintptr_t)p->kstack_base,
+               p->kstack_top, sp);
+    }
+    return 1;
 }
 
 void process_set_current(process_t *p)
@@ -1099,6 +1235,7 @@ void process_thread_exit(int code)
     cur->kill_pending = 0;
     cur->state = PROC_ZOMBIE;
     cur->cpu = -1;
+    scheduler_ready_dirty();
     process_wake_joiners(cur->tid);
     if (cur->thread_detached) {
         uint32_t flags = process_table_lock_irqsave();
@@ -1460,6 +1597,14 @@ int process_sysinfo(sys_info_t *out)
         process_t *p = g_procs[i];
         if (p && p->state != PROC_UNUSED && !p->is_idle && !p->group)
             out->process_count++;
+    }
+
+    {
+        sched_stats_t st;
+        scheduler_stats(&st);
+        out->ctx_switches = st.ctx_switches;
+        out->runnable = st.runnable;
+        out->tick_us = st.tick_us;
     }
 
     return 0;
