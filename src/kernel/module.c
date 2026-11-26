@@ -1,5 +1,7 @@
 #include <kernel/module.h>
 #include <kernel/ksym.h>
+#include <kernel/log.h>
+#include <drivers/console/serial.h>
 #include <kernel/heap.h>
 #include <kernel/string.h>
 #include <kernel/initrd.h>
@@ -346,6 +348,8 @@ int modules_load_blob(const char *name, const void *data, size_t size)
 
     slot->loaded = 1;
     g_mod_count++;
+    kdbg("[kmod] %s base=0x%x size=0x%x\n", slot->name,
+         (uint32_t)(uintptr_t)slot->base, (uint32_t)slot->size);
     (void)shstr;
     return 0;
 }

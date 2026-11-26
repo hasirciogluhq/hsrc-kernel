@@ -118,7 +118,7 @@
 
 ---
 
-### FAZ 3 — Ertelemeli iş altyapısı (kthread + ktimer + workqueue)
+### FAZ 3 — Ertelemeli iş altyapısı (kthread + ktimer + workqueue) — ✅ ÇEKİRDEK (T3.1–T3.3)
 **Ne:** `kthread_create/join`, tek-shot ve periyodik `ktimer`, `workqueue_submit/flush`.
 
 **Neden:** Bugün kernel'de ertelemeli iş yok: sürücüler `drivers_poll()` ile, `DisplayController` tick'i timer IRQ'ya bağlı. Networking'de TCP RTO/retransmit **tamamen** buna bağlı (kodda `rto|retransmit` grep = 0 sonuç) — yani yeni istek (TCP/DNS/TLS) bu faz olmadan yapılamaz.
@@ -130,6 +130,14 @@
 **Risk:** Timer IRQ içinde workqueue çalıştırmak yasak — sadece "kaldır" işareti; gerçek iş `kthread` bağlamında.
 
 **Kabul:** kunit: `ktimer.oneshot`, `ktimer.periodic_cancel`, `wq.order_and_flush`; ölçüm: bir ktimer 10 ms'de ±1 tick içinde tetiklenir.
+
+**Durum:** T3.1–T3.3 ✅ (`ktimer.ktimer_oneshot`, `ktimer.ktimer_periodic_cancel`,
+`ktimer.ktimer_params_rejected`, `ktimer.kthread_create_join`, `wq.wq_order_and_flush` yeşil).
+T3.4/T3.5 açık: `DisplayController` tick'i hâlâ timer IRQ'da (SMP uyanma bug'ı B3 yüzünden),
+`kevent` timeout'u ktimer'a bağlanmadı.
+
+**Ek (bu turda kapsam):** *CLI-first boot* — varsayılan boot konsol (GUI `gui=1` ile opt-in),
+kernel text shell idle yolundan poll ediliyor (`include/kernel/kshell.h`).
 
 ---
 
@@ -238,3 +246,23 @@
 | `src/tests/kunit_suites.c` | +3 case (heap.poison, vmm.identity_map, sched.stats) → 19 → 22 |
 
 **Düzeltilen kendi hatam:** `scheduler_has_runnable_apps()` kilit alırken `schedule()` içinden (kilit tutulurken) çağrılıyordu → self-deadlock, 5 app yerine 1 app başlıyordu. `has_runnable_apps_locked()` ayrıldı.
+
+### Tur 3 — FAZ 3 çekirdeği (kthread/ktimer/workqueue) + CLI-first boot
+
+| Dosya | Ne |
+|---|---|
+| `include/kernel/ktimer.h`, `src/kernel/ktimer.c` | yeni: `ktimer_start/_periodic/_cancel` (32 slot, tick tabanlı deadline), `workqueue_submit/flush` (64 giriş, FIFO, `kworker` thread'i), `kthread_create/join` (16 slot, `process_create` + trampoline) |
+| `src/arch/x86/irq_impl.c` | timer IRQ → `ktimer_on_tick()` (deadline'ı geçenleri topla, kilidi bırak, çağır) |
+| `include/kernel/kshell.h`, `src/kernel/kshell.c` | yeni: kernel text shell — `help mem ps sched timers ls cat uptime kunit init gui halt`; **thread değil**, `kshell_poll()` idle yolundan |
+| `src/kernel/main.c` | boot modu: varsayılan **konsol**, `gui=1` ile GUI yolu; `ktimer_init()/workqueue_init()` scheduler_init sonrası; kunit artık **kernel thread**'te (scheduler canlıyken) koşuyor |
+| `src/kernel/scheduler.c` | `idle_halt()` → `kshell_poll()`; `schedule()` öncesi `ctx.esp` kstack sınır sanity logu (`[sched] BAD CTX`) |
+| `src/kernel/process.c` | `process_reap_graveyard()` üç kapı: `p == cur`, `proc_still_on_cpu(p)`, `ticks <= p->last_run_tick` — zombi kstack'i hâlâ `context_switch` içindeki thread'den alınmasın |
+| `src/tests/kunit_suites.c` | +6 case: `ktimer.oneshot`, `ktimer.periodic_cancel`, `ktimer.params_rejected`, `kthread.create_join`, `kshell.exec_basics`, `wq.order_and_flush` → 22 → 28 |
+| `scripts/test.sh` | kernel katmanı `-smp 1` (B3 gerekçesi script içinde); host katmanı değişmedi |
+
+**Öğrenilen iki tuzak:** ① `process_suspend()` sadece state yazar, **uyutmaz** — bloklamak için
+`process_block(); schedule();` çifti şart (kevent_wait da böyle yapıyor). ② `sti; hlt` bir *thread*
+içinde kullanılamaz: timer IRQ yalnız CPU0'a düşüyorsa başka CPU'ya göçen thread sonsuza kadar halt'ta kalır.
+
+**Açık kalan:** B2 (kstack bozulması, user process varken), B3 (SMP'de kthread uyanma yolu).
+`DisplayController` tick'i (T3.4) B3 çözülene kadar timer IRQ'da kalıyor.

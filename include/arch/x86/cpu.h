@@ -39,6 +39,17 @@ typedef struct cpu_info {
 
 void   cpu_init_bsp(void);
 void   cpu_fpu_init(void);         /* CR0/CR4: enable FXSAVE path (playbook) */
+
+/*
+ * Hardware data breakpoint (debug registers) on a 4-byte word.
+ *
+ * Used only for bug hunting: "any write to this address raises #DB" lets the
+ * kernel print the exact EIP of a wild writer instead of guessing. i386 has 4
+ * slots; slot 0 is enough here. `on = 0` disables it.
+ */
+void   cpu_watch_write(uint32_t addr, int on);
+uint32_t cpu_watch_fault_eip(void); /* EIP captured by the last #DB, 0 = none */
+void   cpu_watch_note_fault(uint32_t eip);
 void   cpu_detect(void);           /* CPUID probe (call once on BSP) */
 void   cpu_debug_dump(void);       /* serial debug: topology + online CPUs */
 const cpu_info_t *cpu_info(void);

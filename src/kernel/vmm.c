@@ -514,3 +514,43 @@ int vmm_map_buf_user(addrspace_t *as, void *ptr, size_t len)
     pa = start;
     return vmm_map_pages(as, start, pa, npages, VMM_WRITE | VMM_USER);
 }
+
+/*
+ * Alias scanner (bug hunting, B2): find user VAs in `as` that map the physical
+ * page containing `pa`. A kernel stack page aliased into a user address space
+ * is exactly the "silent corruption" shape: the writer uses a different linear
+ * address, so neither a linear watchpoint nor a heap audit can name it.
+ *
+ * Returns the number of found mappings, writing up to `max` VAs.
+ */
+int vmm_find_phys_mappings(addrspace_t *as, uint32_t pa, uint32_t *vas, int max)
+{
+    uint32_t page = pa & PTE_ADDR_MASK;
+    uint32_t irqf;
+    int found = 0;
+
+    if (!as || !as->pd)
+        return 0;
+    irqf = spin_lock_irqsave(&g_vmm_lock);
+    for (uint32_t pdi = 0; pdi < 1024u; pdi++) {
+        uint32_t pde = as->pd[pdi];
+        uint32_t *pt;
+
+        if (!(pde & VMM_PRESENT))
+            continue;
+        pt = (uint32_t *)(uintptr_t)(pde & PTE_ADDR_MASK);
+        for (uint32_t pti = 0; pti < 1024u; pti++) {
+            uint32_t pte = pt[pti];
+
+            if (!(pte & VMM_PRESENT))
+                continue;
+            if ((pte & PTE_ADDR_MASK) != page)
+                continue;
+            if (vas && found < max)
+                vas[found] = (pdi << 22) | (pti << 12);
+            found++;
+        }
+    }
+    spin_unlock_irqrestore(&g_vmm_lock, irqf);
+    return found;
+}

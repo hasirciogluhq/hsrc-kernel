@@ -178,6 +178,8 @@ int         process_kstack_ok(process_t *p);
 int         process_kstack_report(process_t *p, const char *where);
 void        process_kstack_set_fatal(int on);
 int         process_kstack_fatal(void);
+/* Hardware write watchpoint on each new stack canary (cmdline kstackwatch=1). */
+void        process_kstack_set_watch(int on);
 /* 1 when [addr, addr+len) touches a live kernel stack (mapping guard). */
 int         process_kstack_overlaps(uint32_t addr, size_t len);
 process_t  *process_current(void);

@@ -43,6 +43,8 @@ static const ksym_t g_ksyms[] = {
     { "heap_free",          (void *)heap_free },
 
     { "vmm_identity_map_range", (void *)vmm_identity_map_range },
+    { "vmm_unmap_pages",    (void *)vmm_unmap_pages },
+    { "process_get",        (void *)process_get },
 
     { "memcpy",             (void *)memcpy },
     { "memset",             (void *)memset },

@@ -19,6 +19,7 @@
 #include <drivers/console/serial.h>
 #include <arch/x86/gdt.h>
 #include <arch/x86/cpu.h>
+#include <arch/x86/irq.h>
 #include <arch/x86/lapic.h>
 
 /*
@@ -41,6 +42,7 @@ static uint64_t    g_proc_page_last_tick;
 
 /* kstack canary bookkeeping (defined next to process_kstack_ok). */
 static void kstack_clear_seen(int slot);
+static int  g_kstack_watch;
 
 uint32_t process_table_lock_irqsave(void)
 {
@@ -90,7 +92,15 @@ static process_t *process_alloc_struct(void)
         return NULL;
     memset(p, 0, sizeof(*p));
 
-    kbase = (uint32_t *)kmalloc_aligned(PROC_KSTACK_SIZE, 16);
+    /*
+     * Page-aligned, page-sized stack (2 pages at the moment).
+     *
+     * The heap neighbours of a stack must never share a page with it: other
+     * kernel code maps heap buffers into user address spaces at their identity
+     * VA with whole-page granularity (vmm_map_buf_user), so a stack that shares
+     * a page with such a buffer is writable from ring 3. See B2 in task.md.
+     */
+    kbase = (uint32_t *)kmalloc_aligned(PROC_KSTACK_SIZE, PAGE_SIZE);
     if (!kbase) {
         kfree(p);
         return NULL;
@@ -124,8 +134,22 @@ static int process_ensure_ustack(process_t *p, uint32_t want)
     if (!nb)
         return -1;
     memset(nb, 0, need);
-    if (p->ustack_base)
+    if (process_kstack_overlaps((uint32_t)(uintptr_t)nb, need))
+        kerr("[mm] OVERLAP: ustack 0x%x+%u sits on a kernel stack\n",
+             (uint32_t)(uintptr_t)nb, need);
+    if (p->ustack_base) {
+        /*
+         * B2 root cause: the old stack pages were returned to the heap while
+         * their PTEs stayed in the address space. The next fault on that VA
+         * range saw "already mapped" and the process kept writing into memory
+         * that had already been handed to someone else - including other
+         * threads' kernel stacks. Unmap first, then free.
+         */
+        if (p->as && p->ustack_size)
+            vmm_unmap_pages(p->as, USER_STACK_TOP - p->ustack_size,
+                            p->ustack_size / PAGE_SIZE);
         mm_free_pages(p->ustack_base, p->ustack_size / PAGE_SIZE);
+    }
     p->ustack_base = (uint32_t *)nb;
     p->ustack_size = need;
     p->ustack_top = USER_STACK_TOP;
@@ -693,6 +717,15 @@ static void setup_kstack(process_t *p, void (*trampoline)(void (*)(void)), void 
     /* Arm the overflow canary at the bottom of the stack (see process.h). */
     p->kstack_base[0] = PROC_KSTACK_CANARY;
     kstack_clear_seen(p->slot);
+    /* Optional hardware watchpoint (cmdline kstackwatch=1): watch the *magic*
+     * word of the stack's own heap header - only heap/corruption code touches
+     * that address, so the #DB names the writer's EIP. */
+    if (g_kstack_watch) {
+        cpu_watch_write((uint32_t)(uintptr_t)&p->kstack_base[-1], 1);
+        /* Self-test: this write MUST raise #DB, otherwise the guest debug
+         * registers are not working and a silent "no hit" means nothing. */
+        p->kstack_base[-1] = PROC_KSTACK_CANARY;
+    }
     *--sp = (uint32_t)entry;
     *--sp = 0; /* dummy return for trampoline */
     *--sp = (uint32_t)trampoline; /* ret eip */
@@ -740,6 +773,32 @@ void process_init(void)
     g_proc_page_last_tick = 0;
 }
 
+/*
+ * Is this thread still executing (or being switched away from) on any CPU?
+ *
+ * Reaping a zombie frees its kernel stack, so the block may be handed to
+ * another thread or memset by the heap. That is only safe once no CPU is still
+ * running on that stack - which is what this checks. Before this guard, a
+ * thread that exits on CPU0 could have its stack freed by CPU1's reaper while
+ * CPU0 was still inside context_switch(), which produced exactly the symptoms
+ * of B2: a live thread resuming at a garbage EIP and kernel-stack headers
+ * zeroed underneath their owner.
+ */
+static int proc_still_on_cpu(process_t *p)
+{
+    int n = cpu_count();
+
+    if (n > CPU_MAX)
+        n = CPU_MAX;
+    for (int i = 0; i < n; i++) {
+        cpu_t *c = cpu_get(i);
+
+        if (c && c->current == p)
+            return 1;
+    }
+    return 0;
+}
+
 void process_reap_graveyard(void)
 {
     process_t *cur = process_current();
@@ -748,7 +807,10 @@ void process_reap_graveyard(void)
 
     while (*pp) {
         process_t *p = *pp;
-        if (p == cur) {
+        /* Skip: ourselves, anything a CPU still points at, and anything that
+         * ran in the current tick (it may still be inside context_switch()). */
+        if (p == cur || proc_still_on_cpu(p) ||
+            irq_timer_ticks() <= p->last_run_tick) {
             pp = &p->free_next;
             continue;
         }
@@ -878,6 +940,14 @@ process_t *process_current(void)
 static uint32_t g_kstack_seen_bits[PROC_MAX / 32];
 static int g_kstack_fatal;
 
+void process_kstack_set_watch(int on)
+{
+    g_kstack_watch = on ? 1 : 0;
+    /* Applies to the next armed stack; disable immediately when turning off. */
+    if (!g_kstack_watch)
+        cpu_watch_write(0, 0);
+}
+
 void process_kstack_set_fatal(int on)
 {
     g_kstack_fatal = on ? 1 : 0;
@@ -997,6 +1067,53 @@ int process_kstack_report(process_t *p, const char *where)
                (uint32_t)p->tid, p->name[0] ? p->name : "?",
                where ? where : "?", (uint32_t)(uintptr_t)p->kstack_base,
                p->kstack_top, sp);
+    }
+    {
+        size_t bsz = 0;
+        uint32_t bmagic = 0;
+        uint32_t blocks = 0;
+        uint32_t used = 0;
+        uint32_t bad;
+        int ok = heap_block_info(p->kstack_base, &bsz, &bmagic);
+
+        bad = heap_audit(&blocks, &used);
+        kerr("[kstack] heap hdr: ok=%d size=0x%x magic=0x%x (USED=0x%x FREE=0x%x) "
+             "audit=%u blocks=%u used=%u overruns=%u double_frees=%u\n",
+             ok, (uint32_t)bsz, bmagic, 0xA110C001u, 0xF4EEB10Cu, bad, blocks,
+             used, heap_overruns(), heap_double_frees());
+        {
+            uint32_t pa = 0, ps = 0, pm = 0, va = 0, vs = 0, vm = 0;
+            if (heap_report_neighbours(p->kstack_base, &pa, &ps, &pm, &va, &vs,
+                                       &vm))
+                kerr("[kstack] prev block=0x%x size=0x%x magic=0x%x | victim "
+                     "block=0x%x size=0x%x magic=0x%x\n",
+                     pa, ps, pm, va, vs, vm);
+            else
+                kerr("[kstack] block not found in heap chain (chain broken)\n");
+        }
+        /* Aliases: is this page mapped into anyone's user address space? */
+        {
+            process_t **tab = process_table();
+            uint32_t base_pa = (uint32_t)(uintptr_t)p->kstack_base & ~4095u;
+
+            for (int i = 0; i < PROC_MAX; i++) {
+                process_t *q = tab[i];
+                process_t *lead;
+                uint32_t vas[4];
+                int n;
+
+                if (!q || q->state == PROC_UNUSED)
+                    continue;
+                lead = process_leader(q);
+                if (!lead || !lead->as)
+                    continue;
+                n = vmm_find_phys_mappings(lead->as, base_pa, vas, 4);
+                if (n > 0)
+                    kerr("[kstack] ALIAS: pid=%u maps stack page 0x%x at va=0x%x "
+                         "(count=%d)\n",
+                         (uint32_t)lead->pid, base_pa, vas[0], n);
+            }
+        }
     }
     return 1;
 }

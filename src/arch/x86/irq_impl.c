@@ -1,5 +1,6 @@
 #include <arch/x86/irq.h>
 #include <kernel/irq.h>
+#include <kernel/ktimer.h>
 #include <kernel/log.h>
 #include <arch/x86/idt.h>
 #include <kernel/contracts/display.h>
@@ -233,6 +234,8 @@ void irq_dispatch(uint32_t irq)
     if (irq == IRQ_TIMER) {
         g_timer_ticks++;
         scheduler_wake_sleepers(g_timer_ticks);
+        /* Deadline timers (FAZ 3): callbacks are short by contract. */
+        ktimer_on_tick();
         if (scheduler_current_is_idle() || !scheduler_has_runnable_apps())
             g_idle_ticks++;
         drivers_poll();

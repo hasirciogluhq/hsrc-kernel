@@ -1,4 +1,5 @@
 #include <kernel/heap.h>
+#include <kernel/log.h>
 #include <kernel/spinlock.h>
 #include <kernel/string.h>
 
@@ -351,8 +352,14 @@ static void check_and_poison_free(heap_block_t *b)
 
     if (!g_poison || !b || b->size < HEAP_HDR_SIZE + HEAP_REDZONE_SIZE)
         return;
-    if (*(uint32_t *)((uint8_t *)b + b->size - HEAP_REDZONE_SIZE) != HEAP_REDZONE)
+    if (*(uint32_t *)((uint8_t *)b + b->size - HEAP_REDZONE_SIZE) != HEAP_REDZONE) {
         g_overruns++;
+        if (g_overruns <= 8u) {
+            /* Names the allocation that ran past its end (B2 hunting aid). */
+            kerr("[heap] overrun block=0x%x size=0x%x magic=0x%x\\n",
+                 (uint32_t)(uintptr_t)b, (uint32_t)b->size, b->magic);
+        }
+    }
     payload = b->size - HEAP_HDR_SIZE - HEAP_REDZONE_SIZE;
     memset((uint8_t *)b + HEAP_HDR_SIZE, HEAP_POISON_FREE, payload);
 }
@@ -677,4 +684,110 @@ size_t heap_block_capacity(void *ptr)
     if (blk->size < HEAP_HDR_SIZE + HEAP_REDZONE_SIZE)
         return 0;
     return blk->size - HEAP_HDR_SIZE - HEAP_REDZONE_SIZE;
+}
+
+/*
+ * Inspector for corruption reports: what does the heap think of this pointer?
+ * Returns 1 when a plausible header exists at ptr-HDR, filling out_size and
+ * out_magic.
+ * magic == HEAP_MAGIC_FREE means the block was already freed (double free or a
+ * stale pointer), HEAP_MAGIC_USED means it is live, anything else means the
+ * header itself was overwritten.
+ */
+int heap_block_info(void *ptr, size_t *size, uint32_t *magic)
+{
+    heap_block_t *blk;
+
+    if (!ptr)
+        return 0;
+    blk = (heap_block_t *)((uint8_t *)ptr - HEAP_HDR_SIZE);
+    if (size)
+        *size = blk->size;
+    if (magic)
+        *magic = blk->magic;
+    return block_span_ok(blk) ? 1 : 0;
+}
+
+/*
+ * Arena audit: walk the block chain from the arena start to the wilderness and
+ * verify that the geometric invariant (every block's size is 16-aligned, at
+ * least HEAP_MIN_BLOCK, and lands exactly on the next block's header) holds.
+ *
+ * Any overlap between two live allocations - the nastiest class of heap bug
+ * because it silently hands one owner another owner's memory - shows up here as
+ * a walk that jumps into the middle of a block, i.e. a bad magic or size.
+ *
+ * Returns the number of anomalies (0 = healthy). Fills counts when non-NULL.
+ */
+uint32_t heap_audit(uint32_t *blocks_out, uint32_t *used_out)
+{
+    uint8_t *p;
+    uint32_t blocks = 0;
+    uint32_t used = 0;
+    uint32_t anomalies = 0;
+
+    if (!heap_base || !wilderness || wilderness < heap_base)
+        return 0;
+    for (p = heap_base; p < wilderness;) {
+        heap_block_t *b = (heap_block_t *)p;
+
+        if (b->size < HEAP_MIN_BLOCK || (b->size & 15u) ||
+            p + b->size > wilderness) {
+            anomalies++;
+            break;
+        }
+        if (b->magic == HEAP_MAGIC_USED)
+            used++;
+        else if (b->magic != HEAP_MAGIC_FREE)
+            anomalies++;
+        blocks++;
+        p += b->size;
+    }
+    if (blocks_out)
+        *blocks_out = blocks;
+    if (used_out)
+        *used_out = used;
+    return anomalies;
+}
+
+/*
+ * Neighbourhood report for a corrupted pointer: the block that physically ends
+ * at/just before `ptr` is the most likely source of an overrun, and the block
+ * at `ptr` should be the victim. Fills the first bad step of the chain walk.
+ */
+uint32_t heap_report_neighbours(void *ptr, uint32_t *prev_addr,
+                                uint32_t *prev_size, uint32_t *prev_magic,
+                                uint32_t *victim_addr, uint32_t *victim_size,
+                                uint32_t *victim_magic)
+{
+    uint8_t *p;
+    heap_block_t *prev = NULL;
+
+    if (prev_addr) *prev_addr = 0;
+    if (prev_size) *prev_size = 0;
+    if (prev_magic) *prev_magic = 0;
+    if (victim_addr) *victim_addr = 0;
+    if (victim_size) *victim_size = 0;
+    if (victim_magic) *victim_magic = 0;
+    if (!heap_base || !ptr || !wilderness)
+        return 0;
+
+    for (p = heap_base; p < wilderness;) {
+        heap_block_t *b = (heap_block_t *)p;
+
+        if ((uint8_t *)b == (uint8_t *)ptr - HEAP_HDR_SIZE) {
+            if (prev && prev_addr) *prev_addr = (uint32_t)(uintptr_t)prev;
+            if (prev && prev_size) *prev_size = (uint32_t)prev->size;
+            if (prev && prev_magic) *prev_magic = prev->magic;
+            if (victim_addr) *victim_addr = (uint32_t)(uintptr_t)b;
+            if (victim_size) *victim_size = (uint32_t)b->size;
+            if (victim_magic) *victim_magic = b->magic;
+            return 1;
+        }
+        if (b->size < HEAP_MIN_BLOCK || (b->size & 15u) || p + b->size > wilderness)
+            return 0;
+        prev = b;
+        p += b->size;
+    }
+    return 0;
 }

@@ -41,7 +41,8 @@ typedef struct disp_buf {
   uint16_t gen;
   uint32_t owner_pid;
   uint32_t kind;
-  uint32_t size;
+  uint32_t size;      /* bytes the caller asked for */
+  uint32_t alloc_size; /* page-rounded backing (never lets a neighbour page in) */
   uint8_t *data;
   int mapped;
 } disp_buf_t;
@@ -241,10 +242,37 @@ static int buf_data_refs(const void *data) {
   return n;
 }
 
+/*
+ * Drop the owner's user mapping before the backing memory goes back to the
+ * heap.
+ *
+ * B2 root cause: these buffers are mapped into the owner at their *identity*
+ * VA with U=1 (vmm_map_buf_user). Freeing the backing without unmapping left a
+ * live user mapping pointing at memory that was later handed to someone else -
+ * in practice to other threads' kernel stacks, so ring-3 pixel writes silently
+ * rewrote kernel stacks.
+ */
+static void buf_unmap_owner(disp_buf_t *b) {
+  process_t *p;
+  uint32_t lo, hi, bytes;
+
+  if (!b || !b->data || !b->mapped || !b->owner_pid)
+    return;
+  p = process_get((pid_t)b->owner_pid);
+  if (!p || !p->as)
+    return;
+  bytes = b->alloc_size ? b->alloc_size : b->size;
+  lo = (uint32_t)(uintptr_t)b->data & ~4095u;
+  hi = ((uint32_t)(uintptr_t)b->data + bytes + 4095u) & ~4095u;
+  if (hi > lo)
+    vmm_unmap_pages(p->as, lo, (size_t)((hi - lo) / 4096u));
+}
+
 static void buf_free_slot(disp_buf_t *b) {
   void *data;
   if (!b || !b->used)
     return;
+  buf_unmap_owner(b);
   data = b->data;
   b->data = NULL;
   b->used = 0;
@@ -333,6 +361,7 @@ static long op_buffer_create(disp_buffer_create *a, uint32_t pid) {
   int free_i = -1;
   disp_buf_t *b;
   uint8_t *mem;
+  uint32_t alloc_sz;
 
   if (!a || a->size == 0 || a->size > DISP_MAX_BUF_BYTES)
     return -1;
@@ -350,10 +379,20 @@ static long op_buffer_create(disp_buffer_create *a, uint32_t pid) {
   if (free_i < 0)
     return -1;
 
-  mem = (uint8_t *)kmalloc_aligned(a->size, 16);
+  /*
+   * Page-rounded, page-aligned backing.
+   *
+   * vmm_map_buf_user() maps WHOLE pages at the buffer's identity VA, so a
+   * buffer that ends in the middle of a page hands its neighbours in that page
+   * to ring 3. Rounding the allocation up to a page boundary makes the mapped
+   * range exactly the buffer's own pages - no neighbour leak (this is how a
+   * kernel stack can end up inside user-mapped memory).
+   */
+  alloc_sz = (a->size + 4095u) & ~4095u;
+  mem = (uint8_t *)kmalloc_aligned(alloc_sz, 4096);
   if (!mem)
     return -1;
-  memset(mem, 0, a->size);
+  memset(mem, 0, alloc_sz);
 
   b = &g_bufs[free_i];
   if (b->gen == 0)
@@ -362,6 +401,7 @@ static long op_buffer_create(disp_buffer_create *a, uint32_t pid) {
   b->owner_pid = pid;
   b->kind = a->kind;
   b->size = a->size;
+  b->alloc_size = alloc_sz;
   b->data = mem;
   b->mapped = 0;
   a->handle = pack_handle((uint16_t)free_i, b->gen);
@@ -384,14 +424,21 @@ static int map_disp_buf_for_caller(void *ptr, size_t len) {
   if (!p || !p->as || !ptr || len == 0)
     return -1;
   /*
-   * vmm_map_buf_user() rounds out to whole pages at the buffer's identity VA,
-   * so a wrong length would hand unrelated kernel heap to ring 3. Refuse any
-   * range that touches a live kernel stack before mapping.
+   * vmm_map_buf_user() maps WHOLE pages at the buffer's identity VA, so the
+   * guard must use the page-rounded range - a buffer that merely *ends* next
+   * to a kernel stack still maps the page that contains it. (B2: this rounding
+   * is how ring-3 pixel writes landed on a kernel stack.)
    */
-  if (process_kstack_overlaps((uint32_t)(uintptr_t)ptr, len)) {
-    KLOG_ERR("disp", "buffer 0x%x+%u overlaps a kernel stack - refused\n",
-             (uint32_t)(uintptr_t)ptr, (uint32_t)len);
-    return -1;
+  {
+    uint32_t lo = (uint32_t)(uintptr_t)ptr & ~4095u;
+    uint32_t hi = ((uint32_t)(uintptr_t)ptr + (uint32_t)len + 4095u) & ~4095u;
+
+    if (process_kstack_overlaps(lo, (size_t)(hi - lo))) {
+      KLOG_ERR("disp", "buffer 0x%x+%u (pages 0x%x..0x%x) overlaps a kernel "
+                        "stack - refused\n",
+               (uint32_t)(uintptr_t)ptr, (uint32_t)len, lo, hi);
+      return -1;
+    }
   }
   return vmm_map_buf_user(p->as, ptr, len);
 }
@@ -403,7 +450,7 @@ static long op_buffer_map(disp_buffer_map *a, uint32_t pid) {
   b = buf_lookup(a->handle, pid);
   if (!b || !b->data)
     return -1;
-  if (map_disp_buf_for_caller(b->data, b->size) < 0)
+  if (map_disp_buf_for_caller(b->data, b->alloc_size ? b->alloc_size : b->size) < 0)
     return -1;
   b->mapped = 1;
   a->ptr = b->data;

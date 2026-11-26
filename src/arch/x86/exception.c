@@ -3,6 +3,7 @@
 #include <kernel/mm.h>
 #include <kernel/process.h>
 #include <kernel/types.h>
+#include <arch/x86/cpu.h>
 
 typedef struct {
     uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax;
@@ -38,6 +39,21 @@ static int user_page_fault(exc_regs_t *r, process_t *p)
 void exc_dispatch(exc_regs_t *r)
 {
     process_t *p = process_current();
+
+    /*
+     * #DB from the hardware write watchpoint (cpu_watch_write): report who
+     * wrote and keep running. Debugging aid only - see task.md B2.
+     */
+    if (r->int_no == 1) {
+        uint32_t dr6 = 0;
+        __asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
+        __asm__ volatile("mov %0, %%dr6" ::"r"(0u) : "memory");
+        cpu_watch_note_fault(r->eip);
+        kwarn("[watch] write caught eip=0x%x dr6=0x%x tid=%u name=%s esp=0x%x\n",
+              r->eip, dr6, p ? (uint32_t)p->tid : 0u,
+              (p && p->name[0]) ? p->name : "?", r->esp);
+        return;
+    }
 
     if (r->int_no == 14 && user_page_fault(r, p) == 0)
         return; /* instruction retries: the page is there now */

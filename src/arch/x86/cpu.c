@@ -369,3 +369,34 @@ cpu_t *cpu_current(void)
     c = cpu_by_apic((uint8_t)lapic_id());
     return c ? c : &g_cpus[0];
 }
+
+/* Last EIP captured by the #DB watch handler (0 = no hit yet). */
+static volatile uint32_t g_watch_eip;
+
+uint32_t cpu_watch_fault_eip(void)
+{
+    return g_watch_eip;
+}
+
+void cpu_watch_note_fault(uint32_t eip)
+{
+    g_watch_eip = eip;
+}
+
+/*
+ * DR7 for slot 0: L0 (enable) + RW0 = 01 (write only) + LEN0 = 11 (4 bytes).
+ * DR6 is cleared so a later hit is unambiguous.
+ */
+void cpu_watch_write(uint32_t addr, int on)
+{
+    if (!on) {
+        __asm__ volatile("mov %0, %%dr7" ::"r"(0u) : "memory");
+        __asm__ volatile("mov %0, %%dr6" ::"r"(0u) : "memory");
+        __asm__ volatile("xor %%eax, %%eax; mov %%eax, %%dr0" ::: "eax", "memory");
+        return;
+    }
+    __asm__ volatile("mov %0, %%dr0" ::"r"(addr) : "memory");
+    /* L0=1 | RW0=01 (write only, bits 16-17) | LEN0=11 (4 bytes, bits 18-19). */
+    __asm__ volatile("mov %0, %%dr7" ::"r"(0x000D0001u) : "memory");
+    __asm__ volatile("mov %0, %%dr6" ::"r"(0u) : "memory");
+}

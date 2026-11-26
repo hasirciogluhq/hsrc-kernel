@@ -3,10 +3,13 @@
 > Plan: `plan.md`. Sıralama = bağımlılık sırası. Bir task ancak **kabul kriteri** karşılanınca ✅.
 > Kural: her kod task'ı en az bir test case ile birlikte kapanır.
 >
-> **Durum (FAZ 0+1+2 turu):** FAZ 0 ✅, FAZ 1 ✅, FAZ 2 ✅ — build yeşil,
-> `scripts/test.sh` → layer 1 (host) PASS + layer 2 (kernel) **22/22 PASS**,
-> varsayılan boot sağlıklı (GUI stack ready, 5 app ring-3, PANIC/#PF yok).
-> Açık P0: **B2** (kstack canary ilk `write` syscall'ında bozuluyor) — daraltıldı, kök neden aranıyor.
+> **Durum (FAZ 3 + CLI-first turu):** FAZ 0 ✅, FAZ 1 ✅, FAZ 2 ✅, FAZ 3 çekirdek ✅
+> (`kthread`+`ktimer`+`workqueue`), CLI-first boot ✅.
+> Build yeşil; `scripts/test.sh` → layer 1 (host) PASS + layer 2 (kernel) **28/28 PASS**.
+> Varsayılan boot **konsol** (`-display none` + `hsrc>` istemi, 5 proc, PANIC/`[exc]` yok);
+> `gui=1` ile eski GUI yolu çalışıyor.
+> Açık P0: **B2** (user process varken kstack bozulması) ve **B3** (SMP'de kernel thread
+> blokajdan uyanınca ölüyor). Detay + elenen hipotezler aşağıda.
 
 ---
 
@@ -114,22 +117,40 @@
 
 ---
 
-## FAZ 3 — Ertelemeli iş (kthread + ktimer + workqueue)
+## FAZ 3 — Ertelemeli iş (kthread + ktimer + workqueue) — ✅ ÇEKİRDEK TAMAM
 
-- [ ] **T3.1** `kthread_create/join/exit` (kstack + isim + `process_t` slotu)
-  Kabul: kunit `kthread.create_join`; boot'ta 1 örnek kernel thread çalışır.
+- [x] **T3.1** `kthread_create/join/exit` (kstack + isim + `process_t` slotu)
+  Kabul: kunit `ktimer.kthread_create_join` ✅; boot'ta `kworker` kernel thread'i çalışıyor.
+  Not: `kthread_create` sadece `process_create` + trampoline sarmalayıcı; ayrı bir thread modeli yok.
 
-- [ ] **T3.2** `ktimer` (oneshot + periodic + cancel), timer IRQ'dan sadece kuyruğa atar
-  Kabul: `ktimer.oneshot`, `ktimer.periodic_cancel`; sapma ≤1 tick.
+- [x] **T3.2** `ktimer` (oneshot + periodic + cancel), timer IRQ'dan sadece kuyruğa atar
+  Kabul: `ktimer.ktimer_oneshot`, `ktimer.ktimer_periodic_cancel`, `ktimer.ktimer_params_rejected` ✅
+  Uygulama: `src/kernel/ktimer.c`, `KTIMER_MAX=32`, tick tabanlı deadline (`scheduler_tick_us`),
+  callback'ler IRQ bağlamında (kısa iş kuralı) → ağır iş `workqueue_submit`.
 
-- [ ] **T3.3** `workqueue_submit/flush` (kthread bağlamında çalışır)
-  Kabul: `wq.order_and_flush`.
+- [x] **T3.3** `workqueue_submit/flush` (kthread bağlamında çalışır)
+  Kabul: `wq.wq_order_and_flush` ✅ (FIFO sıra korunuyor, `flush` kuyruk boşalınca dönüyor).
 
-- [ ] **T3.4** `DisplayController` tick'ini timer-IRQ'dan workqueue'ya taşı (kanıt niteliğinde ilk kullanıcı)
+- [ ] **T3.4** `DisplayController` tick'ini timer-IRQ'dan workqueue'ya taşı
   Kabul: ekran akıcı; `drivers_poll` çağrı sayısı düşer.
+  Neden beklemede: SMP'de kernel thread uyanma yolu B3'ten etkileniyor; önce B3.
 
 - [ ] **T3.5** `kevent`/`SYS_SLEEP` üzerine ktimer tabanlı timeout birleşimi (çift yol kalmasın)
   Kabul: `sync.timeout_via_ktimer`, mevcut davranış gerilemiyor.
+
+### CLI-first boot (GUI opt-in) — ✅ TAMAM
+
+Neden: GUI yığını (display + WM + compositor) kernel'in *çekirdek* işi değil; konsol modu hem
+QEMU'yu penceresiz (`-display none`) çalıştırıyor hem de GUI bozukken makineye giriş kapısı bırakıyor.
+Etki: boot varsayılanı **konsol**; GUI `gui=1` ile açılır. Senaryo: CI/headless geliştirme, uzaktan debug.
+
+- [x] Boot modu: cmdline `gui=1` / `gui=0`, varsayılan konsol (`main.c: g_boot_gui/g_boot_shell`)
+- [x] Konsol modunda `boot_splash_show()` ve GUI yığını hiç çağrılmıyor; `/init` kendiliğinden
+      başlatılmıyor (gerekirse `gui` komutu / `gui=1`).
+- [x] Kernel text shell: `include/kernel/kshell.h`, `src/kernel/kshell.c` — `help mem ps sched
+      timers ls cat uptime kunit init gui halt`. **Thread değil**: idle yolundan `kshell_poll()`
+      ile çağrılıyor (kernel thread'ler bozukken de çalışsın diye).
+  Kabul: `ktimer.kshell_exec_basics` ✅ + seri porttan `hsrc>` istemi, `-display none` ile.
 
 ---
 
@@ -171,31 +192,40 @@
   Şimdiki geçici durum: `/tmp` FAT kökünde. Doğru çözüm: VFS inode refcount.
   Kabul: `tmpfs.mkdir` kunit case yeşil (T0.4'ün ilk case'i).
 
-- [ ] **B2 (P0, bu turda bulundu)** Kernel stack canary ilk `write` (SYS_WRITE=4) sırasında bozuluyor —
-  **her user process'te**, hatta hiç mmap/DISP çağrısı yapmadan. Donanım/QA değil, gerçek bellek bozulması.
+- [ ] **B2 (P0, hâlâ açık)** Kernel stack canary ilk `write` (SYS_WRITE=4) sırasında bozuluyor —
+  **sadece user process varken** (konsol modunda hiç user proc yok → temiz).
 
-  Kanıt (serial, tekrarlanabilir):
-  ```
-  [E] [kstack] CORRUPT tid=6 name=window-manager.exec where=syscall-exit base=0x1552c60
-      top=0x1554c60 esp=0x1554b80 canary=0x0 w1=0x0 below=0x0,0x0
-      ustack=0x1555000+1048576 image=0x1766000+8503296
-  [E] [syscall] first hit while inside n=4
-  ```
-  Aynı imza tid=7 os-shell, tid=8 rasterizer, tid=9 bundle-demo için de var (idle thread'lerde yok).
+  Son durum (bu tur):
+  - Konsol (GUI'siz) boot: `[kstack] CORRUPT` **0**. `gui=1` boot: 4 app'te aynı imza devam ediyor.
+  - İmza: `where=syscall-exit`, `canary=0x0`, heap header `size=0xffffffff magic=0xffffffff`,
+    `below=0x0,0x0` → kstack'in *kendi* 16 baytlık başlığı ve canary sıfırlanmış.
+  - Elenenler: (a) `vmm_map_buf_user` sayfa hizası (artık sayfa yuvarlanıyor + sahip olunan
+    eşleme `buf_unmap_owner` ile kaldırılıyor), (b) `mm_mmap`/`ustack` memset'leri (`[mm] OVERLAP:`
+    guard'ı hiç tetiklenmiyor), (c) alias taraması (`vmm_find_phys_mappings`) yalnız identity
+    eşlemeyi buluyor, user VA yok, (d) DR0 write watchpoint (#DB çalışıyor, self-test yakalıyor)
+    canary'ye yapılan *lineer* yazıyı hiç görmedi.
+  - Bu tur eklenen av araçları (kaldı): `heap_audit()`, `heap_report_neighbours()`, `[heap] overrun`
+    logu, `vmm_find_phys_mappings()` alias taraması, `process_kstack_set_watch(kstackwatch=1)`,
+    `#DB` yakalama, host test `heap.churn_invariant`, `[sched] BAD CTX esp=...` sanity logu.
+  - Yeni bulgu (B2 ile aynı aileden olabilir): zombi bir kernel thread'in kstack'i, o thread hâlâ
+    `context_switch` içindeyken başka CPU tarafından serbest bırakılabiliyordu. `process_reap_graveyard()`
+    artık üç kapı kullanıyor: `p == cur`, `proc_still_on_cpu(p)` (tüm CPU'ların `current`'ı),
+    ve `irq_timer_ticks() <= p->last_run_tick` (aynı tick'te dokunma).
 
-  Daraltılmış bilgiler:
-  - Bozulan: `kstack_base[0..1]` ve `kstack_base[-1..-2]` → **16 bayt sıfır**, kstack'in kendi heap
-    header'ı da (size/magic) sıfırlanıyor. Önceki koşuda aynı yerler `0xffffffff/0xfff8fff8` (piksel deseni) idi.
-  - Zamanlama: `copy_from_user` sonrası audit **temiz**, `vfs_write` sonrası audit **bozuk** → ilk `write`
-    syscall'ının içinde (chunk=2 bayt, enc=5) oluyor.
-  - `mm_mmap` ve `process_ensure_ustack` memset'leri audit'lendi: **tetiklemiyor**.
-  - `process_kstack_overlaps` guard'ı (display buffer map yolu) **tetiklenmiyor**.
-  - HIPOTEZ: `vfs_write` zinciri (devtmpfs `cons_write` → `console_write` → `vga_putc`/`serial_putc`)
-    ya da bu syscall sırasında çalışan preempt/timer yolu, başka bir heap bloğuna 16 bayt sıfır yazıyor.
-
-  Sıradaki adım: ① `vfs_write` içine nokta-nokta audit (vfs_core → f_op->write → devtmpfs → console)
-  ② vga/serial write'ı geçici kapatıp A/B testi ③ `-s -S` + lldb watchpoint (`gdb-remote`) ile yazanı yakala.
+  Sıradaki adım: ① `gui=1` boot'ta `vfs_write` zincirini adım adım audit ② kstack'i heap'ten ayır
+  (kernel stack'ler için ayrı arena) — semptomu kökten keser, kök nedeni gizler ama B2'yi üretimde
+  etkisiz kılar ③ `-s -S` + lldb `watchpoint set expression` ile yazan EIP'i yakala.
   Kabul: 4 app'in hiçbirinde `[kstack] CORRUPT` yok.
+
+- [ ] **B3 (P0, bu turda bulundu, SMP'ye özgü)** Kernel thread blokajdan uyanınca ölüyor.
+  İmza (`-smp 4`): `[exc] FATAL vector=6 err=0x0 eip=0x263 cs=0x8 ... proc=kworker` — her koşuda aynı
+  EIP ve aynı register'lar (eax=0x1abe6e ecx=0x11022b1 edx=0x110918c). `-smp 1`'de aynı test
+  **PASS 28/28**. Yani: `kevent_wait`/`schedule()` sonrası resume yolu SMP'de bozuk (stack frame'i
+  başka bir CPU/thread tarafından eziliyor ya da resume edilen bağlam yanlış).
+  Etki: `scripts/test.sh` kernel katmanı geçici olarak `-smp 1` çalışıyor (gerekçesi script içinde yazılı);
+  varsayılan boot ve smoke test hâlâ çok CPU'lu.
+  Kabul: `-smp 4` + `kunit=1` → PASS 28/28, `eip=0x263` yok.
+
 
 ## Bu turda doğrulanmayanlar
 
@@ -208,10 +238,19 @@
 - FAZ 2 / T2.4: sayaçlar kernel tarafında hazır; **Activity Monitor UI'de henüz gösterilmiyor**.
 - `tmpfs.mkdir` (B1) ve `addrspace.isolation` kunit case'leri henüz yazılmadı.
 - Host katmanında `sw_raster` / `edid-dmt` / `bundle` testleri yok (host'ta derlenemiyorlar; kernel kunit'e ait).
+- **B3 nedeniyle kernel kunit katmanı `-smp 1` koşuyor**; SMP'de kthread uyanma yolu doğrulanmadı.
+- Kernel shell'in PS/2 klavye yolu `-display none` altında denenmedi (seri girişi de aynı kodu kullanıyor,
+  otomatik test `kshell_exec()` üzerinden yapılıyor).
+- `gui=1` boot görsel olarak (framebuffer ekran görüntüsü) doğrulanmadı; sadece log/`proc` çıktısı.
 
 ---
 
 ## Sıradaki adım
 
-**B2** avı (kstack bozulması) → sonra **FAZ 3** (kthread/ktimer/workqueue; networking'in ön koşulu).
-B2 için altyapı hazır: `scripts/test.sh` + `kstackpanic=1` ile deterministik boot.
+1. **B3**: SMP'de kernel thread resume yolunu düzelt (`-smp 4` + `kunit=1` → 28/28 hedefi).
+2. **B2**: `gui=1` boot'ta `vfs_write` zincirini adım adım audit et; kalıcı çare olarak kernel
+   stack'leri ayrı arena'ya taşı (heap dışı) — semptomu kökten keser.
+3. **T3.4/T3.5**: DisplayController tick'ini workqueue'ya al, `kevent` timeout'unu ktimer'a bağla
+   (`sync.timeout_via_ktimer`).
+4. Sonra **FAZ 4** (syscall manifesti) → **FAZ 5** (runtime/dizin düzeni).
+

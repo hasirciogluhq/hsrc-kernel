@@ -8,6 +8,7 @@
 #include <kernel/errno.h>
 #include <kernel/log.h>
 #include <kernel/vmm.h>
+#include <kernel/kshell.h>
 #include <arch/x86/gdt.h>
 #include <arch/x86/irq.h>
 #include <arch/x86/cpu.h>
@@ -467,8 +468,12 @@ static void idle_halt(void)
 {
     for (;;) {
         __asm__ volatile("sti; hlt" ::: "memory");
-        if (cpu_id() == 0)
+        if (cpu_id() == 0) {
             drivers_poll();
+            /* Console mode: the shell is polled here, on the idle thread's
+             * stable stack - it must not depend on kernel threads existing. */
+            kshell_poll();
+        }
         if (scheduler_has_runnable_apps())
             break;
     }
@@ -706,6 +711,14 @@ void schedule(void)
     }
 
     /* PRE: g_sched_lock + IRQs off — playbook contract. */
+    if (next->kstack_base && next->kstack_top) {
+        if (next->ctx.esp < (uint32_t)(uintptr_t)next->kstack_base ||
+            next->ctx.esp > next->kstack_top) {
+            kerr("[sched] BAD CTX esp=0x%x base=0x%x top=0x%x tid=%u name=%s\n",
+                 next->ctx.esp, (uint32_t)(uintptr_t)next->kstack_base,
+                 next->kstack_top, (uint32_t)next->tid, next->name);
+        }
+    }
     context_switch_locked(old_ctx, &next->ctx);
     spin_unlock_irqrestore(&g_sched_lock, flags);
 }

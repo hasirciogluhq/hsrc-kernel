@@ -60,6 +60,9 @@ int vmm_unmap_pages(addrspace_t *as, uint32_t va, size_t npages);
 int vmm_identity_map_range(uint32_t pa, size_t len);
 
 uint32_t vmm_va_to_pa(addrspace_t *as, uint32_t va);
+/* Bug hunting: user VAs in `as` that map the page containing `pa`. */
+int      vmm_find_phys_mappings(addrspace_t *as, uint32_t pa, uint32_t *vas,
+                                int max);
 
 /* PTE flags of a mapped page (VMM_PRESENT/WRITE/USER), 0 when unmapped. */
 uint32_t vmm_page_flags(addrspace_t *as, uint32_t va);

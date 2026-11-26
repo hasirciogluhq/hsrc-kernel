@@ -12,6 +12,9 @@
 #include <kernel/contracts/display_kmd.h>
 #include <kernel/env.h>
 #include <kernel/kunit.h>
+#include <kernel/kshell.h>
+#include <kernel/ktimer.h>
+#include <kernel/ktimer.h>
 #include <kernel/log.h>
 #include <kernel/epoll.h>
 #include <kernel/errno.h>
@@ -46,6 +49,17 @@ static void klog_heap(const char *tag) {
 }
 
 static int g_kunit_requested;
+
+/* Entry point of the kunit kernel thread (needs ktimer.h for kthread_create). */
+static void kunit_thread_entry(void *arg);
+/*
+ * Boot mode. Default is CONSOLE: no display stack, no splash, no window
+ * manager - just the kernel text shell over serial/VGA. The GUI stays opt-in
+ * (cmdline "gui=1" or boot.gui=1 in /etc/environment) while it is being
+ * finished; that keeps QEMU headless ("-display none") and the boot fast.
+ */
+static int g_boot_gui;
+static int g_boot_shell = 1;
 
 static int starts_with(const char *s, const char *prefix)
 {
@@ -110,6 +124,12 @@ static void log_level_from_etc(void)
   }
 }
 
+static void kunit_thread_entry(void *arg)
+{
+  (void)arg;
+  (void)kunit_run_all();
+}
+
 void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
   bootmem_layout_t mem;
 
@@ -141,6 +161,25 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
     }
     if (strstr(cmd, "kstackpanic=1"))
       process_kstack_set_fatal(1);
+    if (strstr(cmd, "kstackwatch=1")) {
+      process_kstack_set_watch(1);
+      kinfo("[boot] kstack hardware watch on\n");
+    }
+    /* heappoison=1: 0xAA/0xDD fill + redzone checks (slow, for bug hunting). */
+    if (strstr(cmd, "heappoison=1")) {
+      heap_set_poison(1);
+      kinfo("[boot] heap poison on\n");
+    }
+    if (strstr(cmd, "gui=1")) {
+      g_boot_gui = 1;
+      kinfo("[boot] GUI boot requested (cmdline)\n");
+    }
+    if (strstr(cmd, "shell=0"))
+      g_boot_shell = 0;
+    if (strstr(cmd, "gui=0")) {
+      g_boot_gui = 0;
+      g_boot_shell = 1;
+    }
     {
       char *lp = strstr(cmd, "loglevel=");
       if (lp) {
@@ -199,6 +238,10 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
   service_init();
   scheduler_init();
   klog("[boot] scheduler_init done\n");
+  /* Deferred-work infrastructure (FAZ 3): timers + one kernel worker. */
+  ktimer_init();
+  workqueue_init();
+  klog("[boot] ktimer/workqueue ready\n");
   smp_init();
   cpu_debug_dump();
   time_init();
@@ -276,25 +319,35 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
       (void)vfs_close(fd);
   }
 
-  /* Kernel is standalone: no display/disp → continue without GUI, not halt. */
-  if (gui_stack_ready()) {
+  /*
+   * Boot mode: GUI is opt-in. Without it the machine comes up as a pure text
+   * console (kernel shell on serial + keyboard), which is what the QEMU
+   * headless workflow ("-display none") wants while the desktop stack is being
+   * finished.
+   */
+  if (g_boot_gui && gui_stack_ready()) {
     klog("[boot] GUI stack ready (display + DisplayController)\n");
     boot_splash_show();
-  } else {
-    klog("[boot] GUI stack unavailable\n");
+  } else if (g_boot_gui) {
+    klog("[boot] GUI requested but unavailable - falling back to console\n");
     if (display_controller_gpu_active() && !display_controller_api_get())
       klog("[boot] hint: GPU driver present but DisplayController callable "
            "interface is missing\n");
-    display_console_hold(0xFF1B2432u);
+    g_boot_gui = 0;
+    g_boot_shell = 1;
+  } else {
+    klog("[boot] console mode (no GUI) - kernel shell on serial/VGA\n");
   }
 
   service_register_builtin_defaults();
 
   log_level_from_etc();
-  if (g_kunit_requested)
-    (void)kunit_run_all();
-  userspace_boot();
-  service_bind_existing_processes();
+  if (g_boot_gui) {
+    userspace_boot();
+    service_bind_existing_processes();
+  }
+  if (g_boot_shell)
+    kshell_init();
   klog_heap("[boot]");
 
   {
@@ -313,6 +366,16 @@ void kernel_main(uint32_t magic, multiboot_info_t *mbi) {
       }
     }
     klog_uint("[boot] ready processes=", (uint32_t)n);
+  }
+
+  /*
+   * kunit runs in a kernel thread, after the scheduler is live: half of the
+   * suite (kthread, workqueue, timers with real IRQs) cannot be tested from a
+   * pre-scheduler context where nothing else ever runs.
+   */
+  if (g_kunit_requested) {
+    if (kthread_create("kunit", kunit_thread_entry, NULL) <= 0)
+      kerr("[kunit] could not start the test thread\n");
   }
 
   klog("[boot] scheduler_start\n");

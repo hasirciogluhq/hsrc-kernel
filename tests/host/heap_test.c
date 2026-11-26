@@ -169,6 +169,91 @@ static void test_heap_poison_redzone_double_free(void)
     heap_set_poison(0);
 }
 
+/*
+ * Deterministic churn: mixed sizes, mixed alignment (page-aligned like kernel
+ * stacks and display buffers), random frees. After every operation the block
+ * chain must still be consistent and no two live blocks may overlap - that is
+ * exactly the invariant B2 breaks inside the kernel.
+ */
+static void test_heap_churn_invariant(void)
+{
+    enum { SLOTS = 48, OPS = 3000 };
+    static void *ptr[SLOTS];
+    static size_t len[SLOTS];
+    unsigned seed = 12345u;
+    int i;
+
+    heap_setup();
+    for (i = 0; i < SLOTS; i++) {
+        ptr[i] = 0;
+        len[i] = 0;
+    }
+
+    for (int op = 0; op < OPS; op++) {
+        int slot;
+
+        seed = seed * 1103515245u + 12345u;
+        slot = (int)((seed >> 16) % (unsigned)SLOTS);
+
+        if (ptr[slot]) {
+            kfree(ptr[slot]);
+            ptr[slot] = 0;
+            HT_EQ(heap_audit(0, 0), 0u);
+        } else {
+            size_t want;
+            size_t al;
+
+            seed = seed * 1103515245u + 12345u;
+            switch ((seed >> 8) % 4u) {
+            case 0:
+                want = 8192;
+                al = 4096;
+                break;
+            case 1:
+                want = (size_t)4096 * (1 + ((seed >> 12) % 8u));
+                al = 4096;
+                break;
+            case 2:
+                want = 64 + ((seed >> 12) % 4096u);
+                al = 16;
+                break;
+            default:
+                want = 8 + ((seed >> 12) % 512u);
+                al = 16;
+                break;
+            }
+            ptr[slot] = al > 16 ? kmalloc_aligned(want, al) : kmalloc(want);
+            len[slot] = want;
+            if (!ptr[slot]) {
+                len[slot] = 0;
+                continue;
+            }
+            if (al > 16)
+                HT_EQ(((unsigned long)ptr[slot]) & (al - 1u), 0u);
+
+            /* No live block may overlap another. */
+            for (int j = 0; j < SLOTS; j++) {
+                unsigned long a0, a1, b0, b1;
+                if (j == slot || !ptr[j])
+                    continue;
+                a0 = (unsigned long)ptr[slot];
+                a1 = a0 + len[slot];
+                b0 = (unsigned long)ptr[j];
+                b1 = b0 + len[j];
+                HT_ASSERT(a1 <= b0 || b1 <= a0);
+            }
+            HT_EQ(heap_audit(0, 0), 0u);
+        }
+    }
+
+    for (i = 0; i < SLOTS; i++) {
+        if (ptr[i])
+            kfree(ptr[i]);
+    }
+    HT_EQ(heap_used(), 0u);
+    HT_EQ(heap_audit(0, 0), 0u);
+}
+
 static void test_heap_exhaustion(void)
 {
     void *blocks[128];
@@ -222,5 +307,9 @@ void run_heap_tests(void)
 
     ht_begin("heap.exhaustion");
     test_heap_exhaustion();
+    ht_end();
+
+    ht_begin("heap.churn_invariant");
+    test_heap_churn_invariant();
     ht_end();
 }

@@ -36,7 +36,19 @@ int      heap_poison_enabled(void);
 /* Overruns caught by the redzone + double frees caught by the block magic. */
 uint32_t heap_overruns(void);
 uint32_t heap_double_frees(void);
+/* Inspector for corruption reports (see heap.c): 1 = plausible header. */
+int      heap_block_info(void *ptr, size_t *size, uint32_t *magic);
 /* Usable payload bytes of an allocation (0 when poison is off or ptr is bad). */
 size_t   heap_block_capacity(void *ptr);
+/*
+ * Walk the arena and check the block-chain invariant. Any number > 0 means the
+ * heap is corrupt (overlapping or overwritten headers) - see B2.
+ */
+uint32_t heap_audit(uint32_t *blocks_out, uint32_t *used_out);
+/* Locate the block physically before `ptr` (overrun suspect) and at `ptr`. */
+uint32_t heap_report_neighbours(void *ptr, uint32_t *prev_addr,
+                                uint32_t *prev_size, uint32_t *prev_magic,
+                                uint32_t *victim_addr, uint32_t *victim_size,
+                                uint32_t *victim_magic);
 
 #endif

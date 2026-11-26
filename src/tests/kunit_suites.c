@@ -9,7 +9,10 @@
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/irq.h>
+#include <kernel/kshell.h>
+#include <kernel/ktimer.h>
 #include <kernel/kunit.h>
+#include <arch/x86/irq.h>
 #include <kernel/log.h>
 #include <kernel/mm.h>
 #include <kernel/process.h>
@@ -458,6 +461,150 @@ static void sched_tick_params(void)
     KUNIT_EXPECT_TRUE(p.life_ticks > 0u);
 }
 
+/* ---- FAZ 3: ktimer / workqueue / kthread -------------------------------- */
+
+static volatile uint32_t g_kt_hits;
+static volatile uint32_t g_wq_order[8];
+static volatile uint32_t g_wq_n;
+static volatile uint32_t g_wq_done;
+
+static void kt_bump(void *arg)
+{
+    (void)arg;
+    g_kt_hits++;
+}
+
+/*
+ * Wait (tick granularity) until pred() is true or the budget runs out.
+ *
+ * Uses process_suspend(), not "sti; hlt": the timer IRQ is delivered to CPU 0
+ * only, so a thread that migrates to another CPU would halt forever.
+ */
+static int wait_ticks(uint32_t max_ticks, int (*pred)(void))
+{
+    uint64_t end = irq_timer_ticks() + max_ticks;
+
+    /* Spin, do not block: this also proves the timer IRQ preempts a busy
+     * kernel thread (it does the same job as a preemption self-test). */
+    while (irq_timer_ticks() < end) {
+        if (pred && pred())
+            return 0;
+        __asm__ volatile("pause" ::: "memory");
+    }
+    return (pred && pred()) ? 0 : -1;
+}
+
+static int kt_fired_1(void) { return g_kt_hits >= 1u; }
+static int kt_fired_2(void) { return g_kt_hits >= 2u; }
+
+static void ktimer_oneshot(void)
+{
+    int id;
+
+    g_kt_hits = 0;
+    id = ktimer_start(2000u, kt_bump, NULL); /* ~2 ms */
+    KUNIT_ASSERT_TRUE(id > 0);
+    KUNIT_EXPECT_TRUE(wait_ticks(200u, kt_fired_1) == 0);
+    KUNIT_EXPECT_EQ(g_kt_hits, 1u);
+    /* one-shot: never fires again */
+    (void)wait_ticks(6u, kt_fired_2);
+    KUNIT_EXPECT_EQ(g_kt_hits, 1u);
+    KUNIT_EXPECT_EQ(ktimer_pending(), 0u);
+    KUNIT_EXPECT_EQ(ktimer_cancel(id), -ENOENT);
+}
+
+static void ktimer_periodic_cancel(void)
+{
+    int id;
+    uint32_t before;
+
+    g_kt_hits = 0;
+    id = ktimer_start_periodic(2000u, kt_bump, NULL);
+    KUNIT_ASSERT_TRUE(id > 0);
+    KUNIT_EXPECT_TRUE(wait_ticks(200u, kt_fired_2) == 0);
+    KUNIT_EXPECT_TRUE(ktimer_pending() >= 1u);
+    KUNIT_EXPECT_EQ(ktimer_cancel(id), 0);
+    before = g_kt_hits;
+    (void)wait_ticks(8u, NULL);
+    KUNIT_EXPECT_EQ(g_kt_hits, before); /* cancelled means silent */
+    KUNIT_EXPECT_EQ(ktimer_cancel(0x7FFFFFFF), -ENOENT);
+}
+
+static void ktimer_params_rejected(void)
+{
+    KUNIT_EXPECT_TRUE(ktimer_start(0, kt_bump, NULL) < 0);
+    KUNIT_EXPECT_TRUE(ktimer_start(1000u, NULL, NULL) < 0);
+    KUNIT_EXPECT_TRUE(ktimer_start_periodic(0, kt_bump, NULL) < 0);
+}
+
+static void wq_item(void *arg)
+{
+    uint32_t slot = (uint32_t)(uintptr_t)arg;
+
+    if (g_wq_n < 8u)
+        g_wq_order[g_wq_n++] = slot;
+    g_wq_done++;
+}
+
+static void wq_order_and_flush(void)
+{
+    g_wq_n = 0;
+    g_wq_done = 0;
+    KUNIT_EXPECT_EQ(workqueue_submit(wq_item, (void *)(uintptr_t)1u), 0);
+    KUNIT_EXPECT_EQ(workqueue_submit(wq_item, (void *)(uintptr_t)2u), 0);
+    KUNIT_EXPECT_EQ(workqueue_submit(wq_item, (void *)(uintptr_t)3u), 0);
+    KUNIT_EXPECT_TRUE(workqueue_submit(NULL, NULL) < 0);
+    KUNIT_EXPECT_TRUE(workqueue_flush(3000u) == 0);
+    KUNIT_EXPECT_EQ(workqueue_pending(), 0u);
+    KUNIT_EXPECT_EQ(g_wq_done, 3u);
+    KUNIT_EXPECT_EQ(g_wq_order[0], 1u);
+    KUNIT_EXPECT_EQ(g_wq_order[1], 2u);
+    KUNIT_EXPECT_EQ(g_wq_order[2], 3u);
+}
+
+static volatile int g_kthread_ran;
+
+static void kthread_body(void *arg)
+{
+    g_kthread_ran = 1 + (int)(uintptr_t)arg;
+}
+
+static void kthread_create_join(void)
+{
+    pid_t tid;
+
+    g_kthread_ran = 0;
+    tid = kthread_create("kunit-kt", kthread_body, (void *)(uintptr_t)41u);
+    KUNIT_ASSERT_TRUE(tid > 0);
+    KUNIT_EXPECT_EQ(kthread_join(tid), 0);
+    KUNIT_EXPECT_EQ(g_kthread_ran, 42);
+    KUNIT_EXPECT_TRUE(kthread_create("bad", NULL, NULL) < 0);
+}
+
+static void kshell_exec_basics(void)
+{
+    KUNIT_EXPECT_EQ(kshell_exec("help"), 0);
+    KUNIT_EXPECT_EQ(kshell_exec("mem"), 0);
+    KUNIT_EXPECT_EQ(kshell_exec("ps"), 0);
+    KUNIT_EXPECT_EQ(kshell_exec("sched"), 0);
+    KUNIT_EXPECT_EQ(kshell_exec("timers"), 0);
+    KUNIT_EXPECT_TRUE(kshell_exec("no-such-command") < 0);
+}
+
+static const kunit_case_t wq_cases[] = {
+    KUNIT_CASE(wq_order_and_flush),
+};
+KUNIT_SUITE(wq, wq_cases);
+
+static const kunit_case_t kt_cases[] = {
+    KUNIT_CASE(ktimer_oneshot),
+    KUNIT_CASE(ktimer_periodic_cancel),
+    KUNIT_CASE(ktimer_params_rejected),
+    KUNIT_CASE(kthread_create_join),
+    KUNIT_CASE(kshell_exec_basics),
+};
+KUNIT_SUITE(ktimer, kt_cases);
+
 /* ---- suites ------------------------------------------------------------- */
 
 static const kunit_case_t heap_cases[] = {
@@ -540,5 +687,8 @@ const kunit_suite_t kunit_suites[] = {
       (uint32_t)(sizeof(kstack_cases) / sizeof(kstack_cases[0])) },
     { "sched", sched_cases,
       (uint32_t)(sizeof(sched_cases) / sizeof(sched_cases[0])) },
+    { "ktimer", kt_cases,
+      (uint32_t)(sizeof(kt_cases) / sizeof(kt_cases[0])) },
+    { "wq", wq_cases, (uint32_t)(sizeof(wq_cases) / sizeof(wq_cases[0])) },
     { NULL, NULL, 0 },
 };
