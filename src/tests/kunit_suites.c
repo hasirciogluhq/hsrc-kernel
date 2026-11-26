@@ -16,6 +16,7 @@
 #include <kernel/log.h>
 #include <kernel/mm.h>
 #include <kernel/process.h>
+#include <kernel/process_callbacks.h>
 #include <kernel/scheduler.h>
 #include <kernel/string.h>
 #include <kernel/sync.h>
@@ -588,8 +589,284 @@ static void kshell_exec_basics(void)
     KUNIT_EXPECT_EQ(kshell_exec("ps"), 0);
     KUNIT_EXPECT_EQ(kshell_exec("sched"), 0);
     KUNIT_EXPECT_EQ(kshell_exec("timers"), 0);
+    KUNIT_EXPECT_EQ(kshell_exec("proccb"), 0);
     KUNIT_EXPECT_TRUE(kshell_exec("no-such-command") < 0);
 }
+
+/* ---- process callbacks (ObRegisterCallbacks benzeri) --------------------- */
+
+static volatile uint32_t g_pcb_denies;
+static volatile uint32_t g_pcb_creates;
+static volatile uint32_t g_pcb_exits;
+static volatile uint32_t g_pcb_last_access;
+static volatile pid_t    g_pcb_last_pid;
+static volatile int      g_pcb_reentrant_rc;
+
+static int pcb_deny_query(process_callback_info_t *info)
+{
+    KUNIT_EXPECT_EQ(info->magic, PROCESS_CALLBACK_MAGIC);
+    KUNIT_EXPECT_EQ(info->phase, PROCESS_CALLBACK_PRE);
+    if (info->access_requested & PROCESS_ACCESS_QUERY) {
+        info->denied = 1;
+        g_pcb_denies++;
+        g_pcb_last_access = info->access_requested;
+        g_pcb_last_pid = info->target_pid;
+    }
+    return 0;
+}
+
+static int pcb_mask_query(process_callback_info_t *info)
+{
+    info->access_granted &= ~PROCESS_ACCESS_QUERY;
+    return 0;
+}
+
+static int pcb_create_seen(process_callback_info_t *info)
+{
+    if (info->type == PROCESS_CALLBACK_CREATE) {
+        g_pcb_creates++;
+        g_pcb_last_pid = info->target_pid;
+    } else if (info->type == PROCESS_CALLBACK_EXIT) {
+        g_pcb_exits++;
+    }
+    return 0;
+}
+
+static int pcb_try_register_inside(process_callback_info_t *info)
+{
+    process_callback_registration_t reg;
+    uint32_t handle = 0;
+
+    (void)info;
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN;
+    reg.pre = pcb_mask_query;
+    g_pcb_reentrant_rc = process_callbacks_register(&reg, &handle);
+    return 0;
+}
+
+static void pcb_clear(void)
+{
+    /* Best effort: this helper is called from tests that expect an empty
+     * registry, so stale handles are simply unregistered. */
+    for (uint32_t h = 1; h < 64u; h++)
+        (void)process_callbacks_unregister(h);
+    g_pcb_denies = g_pcb_creates = g_pcb_exits = 0;
+}
+
+static void proccb_register_unregister(void)
+{
+    process_callback_registration_t reg;
+    uint32_t h1 = 0, h2 = 0;
+
+    pcb_clear();
+    KUNIT_EXPECT_EQ(process_callbacks_active(PROCESS_CALLBACK_OPEN), 0u);
+
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN;
+    reg.pre = pcb_mask_query;
+    reg.owner = "kunit";
+    KUNIT_EXPECT_EQ(process_callbacks_register(&reg, &h1), 0);
+    KUNIT_ASSERT_TRUE(h1 != 0u);
+    KUNIT_EXPECT_EQ(process_callbacks_active(PROCESS_CALLBACK_OPEN), 1u);
+
+    reg.post = pcb_create_seen;
+    KUNIT_EXPECT_EQ(process_callbacks_register(&reg, &h2), 0);
+    KUNIT_EXPECT_TRUE(h2 != 0u && h2 != h1);
+    KUNIT_EXPECT_EQ(process_callbacks_active(PROCESS_CALLBACK_OPEN), 2u);
+
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(h1), 0);
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(h2), 0);
+    KUNIT_EXPECT_EQ(process_callbacks_active(PROCESS_CALLBACK_OPEN), 0u);
+
+    /* bad input is rejected, not crashed */
+    KUNIT_EXPECT_EQ(process_callbacks_register(NULL, &h1), -EINVAL);
+    KUNIT_EXPECT_EQ(process_callbacks_register(&reg, NULL), -EINVAL);
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN; /* no callbacks */
+    KUNIT_EXPECT_EQ(process_callbacks_register(&reg, &h1), -EINVAL);
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(0), -EINVAL);
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(4242), -ENOENT);
+}
+
+static void proccb_table_full(void)
+{
+    process_callback_registration_t reg;
+    uint32_t handles[PROCESS_CALLBACK_MAX];
+    uint32_t extra = 0;
+
+    pcb_clear();
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN;
+    reg.pre = pcb_mask_query;
+    for (int i = 0; i < PROCESS_CALLBACK_MAX; i++)
+        KUNIT_ASSERT_EQ(process_callbacks_register(&reg, &handles[i]), 0);
+    KUNIT_EXPECT_EQ(process_callbacks_register(&reg, &extra), -ENOSPC);
+    for (int i = 0; i < PROCESS_CALLBACK_MAX; i++)
+        KUNIT_EXPECT_EQ(process_callbacks_unregister(handles[i]), 0);
+    KUNIT_EXPECT_EQ(process_callbacks_active(PROCESS_CALLBACK_OPEN), 0u);
+}
+
+static void proccb_open_veto(void)
+{
+    process_callback_registration_t reg;
+    uint32_t handle = 0;
+    uint32_t access;
+    process_t *target = process_get(1); /* idle-0: never the calling thread */
+
+    pcb_clear();
+    KUNIT_ASSERT_NOT_NULL(target);
+
+    /* No callbacks: the same open is allowed. */
+    access = PROCESS_ACCESS_QUERY;
+    KUNIT_EXPECT_EQ(process_callbacks_open(&access, target), 0);
+
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN;
+    reg.pre = pcb_deny_query;
+    reg.owner = "kunit";
+    KUNIT_ASSERT_EQ(process_callbacks_register(&reg, &handle), 0);
+
+    access = PROCESS_ACCESS_QUERY;
+    KUNIT_EXPECT_EQ(process_callbacks_open(&access, target), -EACCES);
+    KUNIT_EXPECT_EQ(g_pcb_denies, 1u);
+    KUNIT_EXPECT_EQ(g_pcb_last_pid, target->pid);
+
+    /* A different access (TERMINATE) is not vetoed by this callback. */
+    access = PROCESS_ACCESS_TERMINATE;
+    KUNIT_EXPECT_EQ(process_callbacks_open(&access, target), 0);
+
+    /* ... and process_stat() - the syscall path - is actually refused. */
+    {
+        proc_stat_t st;
+
+        KUNIT_EXPECT_EQ(process_stat(target->pid, &st), -EACCES);
+    }
+
+    /* Self-query always works, or a driver could hide the shell's own ps. */
+    {
+        proc_stat_t st;
+
+        KUNIT_EXPECT_EQ(process_stat(0, &st), 0);
+    }
+
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(handle), 0);
+    access = PROCESS_ACCESS_QUERY;
+    KUNIT_EXPECT_EQ(process_callbacks_open(&access, target), 0);
+}
+
+static void proccb_open_narrow(void)
+{
+    process_callback_registration_t reg;
+    uint32_t handle = 0;
+    uint32_t access;
+    process_t *target = process_get(1);
+
+    pcb_clear();
+    KUNIT_ASSERT_NOT_NULL(target);
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN;
+    reg.pre = pcb_mask_query;
+    KUNIT_ASSERT_EQ(process_callbacks_register(&reg, &handle), 0);
+
+    access = PROCESS_ACCESS_QUERY | PROCESS_ACCESS_TERMINATE;
+    KUNIT_EXPECT_EQ(process_callbacks_open(&access, target), 0);
+    KUNIT_EXPECT_EQ(access & PROCESS_ACCESS_QUERY, 0u);
+    KUNIT_EXPECT_TRUE((access & PROCESS_ACCESS_TERMINATE) != 0u);
+
+    /* Everything masked away means the caller has no authority at all. */
+    access = PROCESS_ACCESS_QUERY;
+    KUNIT_EXPECT_EQ(process_callbacks_open(&access, target), -EACCES);
+
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(handle), 0);
+}
+
+static void proccb_create_exit_notified(void)
+{
+    process_callback_registration_t reg;
+    uint32_t handle = 0;
+    pid_t tid;
+
+    pcb_clear();
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_CREATE;
+    reg.post = pcb_create_seen;
+    reg.owner = "kunit";
+    KUNIT_ASSERT_EQ(process_callbacks_register(&reg, &handle), 0);
+
+    tid = kthread_create("pcb-target", kthread_body, (void *)(uintptr_t)0u);
+    KUNIT_ASSERT_TRUE(tid > 0);
+    KUNIT_EXPECT_TRUE(g_pcb_creates >= 1u);
+    KUNIT_EXPECT_EQ(g_pcb_last_pid, tid);
+    KUNIT_EXPECT_EQ(kthread_join(tid), 0);
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(handle), 0);
+
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_EXIT;
+    reg.post = pcb_create_seen;
+    KUNIT_ASSERT_EQ(process_callbacks_register(&reg, &handle), 0);
+    tid = kthread_create("pcb-exit", kthread_body, (void *)(uintptr_t)0u);
+    KUNIT_ASSERT_TRUE(tid > 0);
+    KUNIT_EXPECT_EQ(kthread_join(tid), 0);
+    KUNIT_EXPECT_TRUE(g_pcb_exits >= 1u);
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(handle), 0);
+}
+
+static void proccb_reentrancy_refused(void)
+{
+    process_callback_registration_t reg;
+    uint32_t handle = 0;
+    uint32_t access = PROCESS_ACCESS_QUERY;
+    process_t *target = process_get(1);
+
+    pcb_clear();
+    g_pcb_reentrant_rc = 0;
+    KUNIT_ASSERT_NOT_NULL(target);
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN;
+    reg.pre = pcb_try_register_inside;
+    KUNIT_ASSERT_EQ(process_callbacks_register(&reg, &handle), 0);
+
+    (void)process_callbacks_open(&access, target);
+    KUNIT_EXPECT_EQ(g_pcb_reentrant_rc, -EBUSY);
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(handle), 0);
+}
+
+static void proccb_stats_consistent(void)
+{
+    process_callback_stats_t before, after;
+    process_callback_registration_t reg;
+    uint32_t handle = 0;
+    uint32_t access = PROCESS_ACCESS_QUERY;
+    process_t *target = process_get(1);
+
+    pcb_clear();
+    KUNIT_ASSERT_NOT_NULL(target);
+    process_callbacks_stats(&before);
+
+    memset(&reg, 0, sizeof(reg));
+    reg.type = PROCESS_CALLBACK_OPEN;
+    reg.pre = pcb_deny_query;
+    KUNIT_ASSERT_EQ(process_callbacks_register(&reg, &handle), 0);
+    (void)process_callbacks_open(&access, target);
+    process_callbacks_stats(&after);
+
+    KUNIT_EXPECT_TRUE(after.registered > before.registered);
+    KUNIT_EXPECT_TRUE(after.notifications > before.notifications);
+    KUNIT_EXPECT_TRUE(after.denials > before.denials);
+    KUNIT_EXPECT_EQ(process_callbacks_unregister(handle), 0);
+}
+
+static const kunit_case_t proccb_cases[] = {
+    KUNIT_CASE(proccb_register_unregister),
+    KUNIT_CASE(proccb_table_full),
+    KUNIT_CASE(proccb_open_veto),
+    KUNIT_CASE(proccb_open_narrow),
+    KUNIT_CASE(proccb_create_exit_notified),
+    KUNIT_CASE(proccb_reentrancy_refused),
+    KUNIT_CASE(proccb_stats_consistent),
+};
+KUNIT_SUITE(proccb, proccb_cases);
 
 static const kunit_case_t wq_cases[] = {
     KUNIT_CASE(wq_order_and_flush),
@@ -690,5 +967,7 @@ const kunit_suite_t kunit_suites[] = {
     { "ktimer", kt_cases,
       (uint32_t)(sizeof(kt_cases) / sizeof(kt_cases[0])) },
     { "wq", wq_cases, (uint32_t)(sizeof(wq_cases) / sizeof(wq_cases[0])) },
+    { "proccb", proccb_cases,
+      (uint32_t)(sizeof(proccb_cases) / sizeof(proccb_cases[0])) },
     { NULL, NULL, 0 },
 };

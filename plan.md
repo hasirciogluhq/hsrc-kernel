@@ -266,3 +266,24 @@ içinde kullanılamaz: timer IRQ yalnız CPU0'a düşüyorsa başka CPU'ya göç
 
 **Açık kalan:** B2 (kstack bozulması, user process varken), B3 (SMP'de kthread uyanma yolu).
 `DisplayController` tick'i (T3.4) B3 çözülene kadar timer IRQ'da kalıyor.
+
+### Tur 4 — Process callbacks (sürücü API'si, ObRegisterCallbacks benzeri)
+
+**Neden:** sürücülerin process üzerindeki işlemleri (açma/sonlandırma/oluşum/ölüm)
+gözetlemesi ve gerektiğinde **reddetmesi** için resmî bir kanca yoktu; her sürücü syscall
+tablosunu ya da `process.c`'yi yamalardı. Bu tur o boşluğu kapatıyor.
+
+| Dosya | Ne |
+|---|---|
+| `include/kernel/process_callbacks.h` | yeni/profesyonel: `EProcessCallbackTypes{OPEN,CREATE,EXIT}`, PRE/POST, `process_callback_info_t` (`magic`/`version`/`size`, `access_requested/granted`, `denied`, `seq`), access bitleri, register/unregister/stats/report, legacy `CallBackList_t`/`CallbackItem_t`/`kProcessRegisterCallback*` korundu |
+| `src/kernel/process_callbacks.c` | registry (16 slot, handle'lı), snapshot + kilitsiz çağrı, CPU-başına reentrancy derinliği (`-EBUSY`), fail-closed verdict, `[proccb] DENY ...` logu, legacy sarmalayıcılar |
+| `src/kernel/process.c` | gerçek kancalar: `process_stat` → QUERY open, `process_kill` → TERMINATE open, `process_create`/`process_create_user_stack` → CREATE, `process_exit`/kill teardown → EXIT; self-erişim muafı |
+| `src/kernel/ksym.c` | kmod'lar için `process_callbacks_register/unregister/stats` ihracı |
+| `src/kernel/kshell.c` | `proccb` komutu (aktif kayıtlar + sayaçlar) |
+| `docs/process-callbacks.md` | yeni: model, kurallar, ABI notları, test tablosu, sınırlar |
+| `src/tests/kunit_suites.c` | +7 case → **28 → 35**: register/unregister, table_full, open_veto, open_narrow, create+exit notify, reentrancy, stats |
+
+**Tasarım kararı:** callback'ler registry kilidi **bırakılarak** çağrılıyor (sürücü içeride
+`process_stat`/`kmalloc` çağırabilsin, deadlock olmasın) ve veto **fail-closed**
+(0 dışı dönüş ya da bozuk `magic` → `-EACCES`). `HANDLE_OPEN` legacy enum'ı
+`PROCESS_CALLBACK_OPEN`'a eşlendi, eski tipler silinmedi.

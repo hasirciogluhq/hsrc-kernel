@@ -1,4 +1,5 @@
 #include <kernel/process.h>
+#include <kernel/process_callbacks.h>
 #include <kernel/env.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
@@ -762,6 +763,7 @@ void thread_regs_from_stack(process_t *p)
 
 void process_init(void)
 {
+    process_callbacks_init();
     spin_init(&g_proc_lock);
     memset(g_procs, 0, sizeof(g_procs));
     g_proc_freelist = NULL;
@@ -1161,6 +1163,8 @@ pid_t process_create(const char *name, void (*entry)(void))
     p->is_user = 0;
     p->user_entry = NULL;
     setup_kstack(p, process_trampoline, entry);
+    /* CREATE observers: kernel thread (kdump/supervisor style drivers care). */
+    process_callbacks_create(p, process_current() ? process_current()->pid : 0);
     return p->pid;
 }
 
@@ -1203,6 +1207,7 @@ pid_t process_create_user_stack(const char *name, void (*entry)(void),
     p->cpu_affinity = 0;
     p->priority = PROC_PRIO_DEF;
     setup_kstack(p, user_trampoline, entry);
+    process_callbacks_create(p, process_current() ? process_current()->pid : 0);
     return p->pid;
 }
 
@@ -1530,6 +1535,8 @@ void process_exit(int code)
         lead->state = PROC_ZOMBIE;
         lead->cpu = -1;
     }
+    /* EXIT observers see the code and the name while the slot still exists. */
+    process_callbacks_exit(lead, code);
     process_snapshot_mark_dirty();
     process_snapshot_publish();
     scheduler_on_exit(lead);
@@ -1547,6 +1554,22 @@ int process_kill(pid_t pid)
         return -ESRCH;
     if (!p->is_user)
         return -EPERM; /* kernel threads only exit themselves */
+
+    /* Terminating a process is an *open for TERMINATE*: a driver may veto it
+     * (self-protection) or narrow it away. Killing yourself is exempt. */
+    {
+        uint32_t access = PROCESS_ACCESS_TERMINATE;
+
+        if (process_leader(cur) != p) {
+            int rc = process_callbacks_open(&access, p);
+
+            if (rc < 0)
+                return rc;
+            if (!(access & PROCESS_ACCESS_TERMINATE))
+                return -EACCES;
+        }
+    }
+
     if (process_leader(cur) == p)
         process_exit(137);
 
@@ -1586,6 +1609,7 @@ int process_kill(pid_t pid)
     } else {
         p->state = PROC_ZOMBIE;
     }
+    process_callbacks_exit(p, 137);
     process_snapshot_mark_dirty();
     process_snapshot_publish();
     return 0;
@@ -1666,6 +1690,26 @@ int process_stat(pid_t pid, proc_stat_t *out)
     p = process_leader(p);
     if (!p)
         return -ESRCH;
+
+    /*
+     * A process stat is "opening the process for QUERY": drivers get a say
+     * here (PROCESS_ACCESS_QUERY), exactly like an object open callback. A
+     * self-query is never filtered - a process may always read itself, or a
+     * driver could lock the shell out of `ps`.
+     */
+    {
+        process_t *cur = process_current();
+        uint32_t access = PROCESS_ACCESS_QUERY;
+
+        if (!cur || process_leader(cur) != p) {
+            int rc = process_callbacks_open(&access, p);
+
+            if (rc < 0)
+                return rc;
+            if (!(access & PROCESS_ACCESS_QUERY))
+                return -EACCES;
+        }
+    }
 
     ticks = p->cpu_ticks;
     stacks = process_stack_bytes(p);

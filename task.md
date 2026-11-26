@@ -4,8 +4,8 @@
 > Kural: her kod task'ı en az bir test case ile birlikte kapanır.
 >
 > **Durum (FAZ 3 + CLI-first turu):** FAZ 0 ✅, FAZ 1 ✅, FAZ 2 ✅, FAZ 3 çekirdek ✅
-> (`kthread`+`ktimer`+`workqueue`), CLI-first boot ✅.
-> Build yeşil; `scripts/test.sh` → layer 1 (host) PASS + layer 2 (kernel) **28/28 PASS**.
+> (`kthread`+`ktimer`+`workqueue`), CLI-first boot ✅, process callbacks (T3.6) ✅.
+> Build yeşil; `scripts/test.sh` → layer 1 (host) PASS + layer 2 (kernel) **35/35 PASS**.
 > Varsayılan boot **konsol** (`-display none` + `hsrc>` istemi, 5 proc, PANIC/`[exc]` yok);
 > `gui=1` ile eski GUI yolu çalışıyor.
 > Açık P0: **B2** (user process varken kstack bozulması) ve **B3** (SMP'de kernel thread
@@ -137,6 +137,19 @@
 
 - [ ] **T3.5** `kevent`/`SYS_SLEEP` üzerine ktimer tabanlı timeout birleşimi (çift yol kalmasın)
   Kabul: `sync.timeout_via_ktimer`, mevcut davranış gerilemiyor.
+
+- [x] **T3.6** Process callbacks (ObRegisterCallbacks benzeri, sürücüler için)
+  Ne: `include/kernel/process_callbacks.h` + `src/kernel/process_callbacks.c`; doküman
+  `docs/process-callbacks.md`. PRE/POST, 3 tip (`OPEN`/`CREATE`/`EXIT`), access bitleri
+  (`QUERY`, `TERMINATE`, `SIGNAL`, `SET_INFO`), 16 slot, handle ile register/unregister.
+  Gerçek kancalar: `process_stat` → QUERY open (veto → `-EACCES`), `process_kill` → TERMINATE
+  open, `process_create*` → CREATE, `process_exit`/`process_kill` → EXIT.
+  Kurallar kodla uygulanı: kilit bırakılarak çağrı (deadlock yok), callback içinden
+  register/unregister → `-EBUSY`, ABI kontrolü (`magic`/`version`/`size`), fail-closed,
+  self-query muafı. Kmod'lar için `ksym` ihracı + kernel shell'de `proccb` komutu.
+  Kabul: kunit **7 case** (`proccb.register_unregister`, `.table_full`, `.open_veto`,
+  `.open_narrow`, `.create_exit_notified`, `.reentrancy_refused`, `.stats_consistent`) ✅
+  → kernel kunit toplam **28 → 35**.
 
 ### CLI-first boot (GUI opt-in) — ✅ TAMAM
 

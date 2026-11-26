@@ -10,6 +10,7 @@
 #include <kernel/epoll.h>
 #include <kernel/initrd_store.h>
 #include <kernel/process.h>
+#include <kernel/process_callbacks.h>
 #include <kernel/proc_mem.h>
 #include <kernel/klock.h>
 #include <kernel/log.h>
@@ -45,6 +46,10 @@ static const ksym_t g_ksyms[] = {
     { "vmm_identity_map_range", (void *)vmm_identity_map_range },
     { "vmm_unmap_pages",    (void *)vmm_unmap_pages },
     { "process_get",        (void *)process_get },
+    { "process_callbacks_register",
+      (void *)process_callbacks_register },
+    { "process_callbacks_unregister", (void *)process_callbacks_unregister },
+    { "process_callbacks_stats", (void *)process_callbacks_stats },
 
     { "memcpy",             (void *)memcpy },
     { "memset",             (void *)memset },

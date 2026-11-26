@@ -5,6 +5,7 @@
 #include <kernel/ktimer.h>
 #include <kernel/log.h>
 #include <kernel/process.h>
+#include <kernel/process_callbacks.h>
 #include <kernel/scheduler.h>
 #include <kernel/string.h>
 #include <kernel/vfs.h>
@@ -64,6 +65,7 @@ static void cmd_help(void)
         "  ps                process/thread table\n"
         "  sched             scheduler parameters and counters\n"
         "  timers            ktimer/workqueue state\n"
+        "  proccb            process-callback registry and counters\n"
         "  ls [path]         list a directory\n"
         "  cat <path>        dump a file (text)\n"
         "  uptime            ticks since boot\n"
@@ -180,6 +182,30 @@ static void cmd_timers(void)
     out("\n");
 }
 
+static void cmd_proccb(void)
+{
+    process_callback_stats_t st;
+
+    process_callbacks_stats(&st);
+    out("open=");
+    out_u(process_callbacks_active(PROCESS_CALLBACK_OPEN));
+    out(" create=");
+    out_u(process_callbacks_active(PROCESS_CALLBACK_CREATE));
+    out(" exit=");
+    out_u(process_callbacks_active(PROCESS_CALLBACK_EXIT));
+    out(" notifications=");
+    out_u(st.notifications);
+    out(" denials=");
+    out_u(st.denials);
+    out(" masks=");
+    out_u(st.masks);
+    out(" faults=");
+    out_u(st.faults);
+    out(" reentrant=");
+    out_u(st.reentrant_blocks);
+    out("\n");
+}
+
 static void cmd_ls(const char *path)
 {
     int fd;
@@ -275,6 +301,8 @@ int kshell_exec(const char *line)
         cmd_sched();
     } else if (strcmp(cmd, "timers") == 0) {
         cmd_timers();
+    } else if (strcmp(cmd, "proccb") == 0) {
+        cmd_proccb();
     } else if (strcmp(cmd, "ls") == 0) {
         cmd_ls(arg);
     } else if (strcmp(cmd, "cat") == 0) {
