@@ -29,7 +29,7 @@ end)
 
 includes("xmake/toolchain.lua")
 includes("xmake/kernel.lua")
-includes("xmake/drivers.lua")
+includes("xmake/drivers.xmake.lua")
 includes("userspace/sdk/sw/xmake.lua")
 includes("userspace/sdk/reed/xmake.lua")
 includes("userspace/sdk/kilim/xmake.lua")
